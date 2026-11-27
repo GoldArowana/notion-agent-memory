@@ -52,8 +52,10 @@ export class Reader {
       this.flight = flight;
     }
     const flight = this.flight;
+    // Keep snapshots serialized, but do not deliver a cancelled flight's error to a new caller.
+    const waitingForCleanup = flight.controller.signal.aborted;
     flight.users++;
-    return new Promise<void>((resolve, reject) => {
+    const wait = new Promise<void>((resolve, reject) => {
       let done = false;
       const finish = (error?: unknown) => {
         if (done) return;
@@ -67,10 +69,11 @@ export class Reader {
       signal?.addEventListener('abort', abort, { once: true });
       flight.promise.then(
         () => finish(),
-        (error) => finish(error),
+        (error) => finish(waitingForCleanup ? undefined : error),
       );
       if (signal?.aborted) abort();
     });
+    return waitingForCleanup ? wait.then(() => this.refresh(signal)) : wait;
   }
   async fresh(signal?: AbortSignal): Promise<void> {
     if (this.status().stale) await this.refresh(signal);

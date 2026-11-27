@@ -136,6 +136,44 @@ test('singleflight: cancelled waiter does not cancel other readers; all waiters 
   await r.quiesce();
   assert.equal(r.status().stale, true);
 });
+test('new refresh callers wait for a cancelled snapshot to settle and can cancel while waiting', async (t) => {
+  const s = setup(t);
+  const started = Promise.withResolvers();
+  const finishCleanup = Promise.withResolvers();
+  let calls = 0;
+  const r = new Reader(s, {
+    async snapshot(_previous, signal) {
+      if (++calls === 1) {
+        started.resolve(signal);
+        await finishCleanup.promise;
+        return [memory('abandoned')];
+      }
+      return [memory('replacement')];
+    },
+  });
+  const first = new AbortController();
+  const abandoned = r.refresh(first.signal);
+  const upstream = await started.promise;
+  first.abort();
+  await assert.rejects(abandoned, { code: 'CANCELLED' });
+  assert.equal(upstream.aborted, true);
+
+  const survivor = Promise.all([r.refresh(), r.refresh()]);
+  const leaving = new AbortController();
+  const waiting = r.refresh(leaving.signal);
+  leaving.abort();
+  try {
+    await assert.rejects(waiting, { code: 'CANCELLED' });
+    assert.equal(calls, 1, 'replacement waits until the old snapshot is settled');
+  } finally {
+    finishCleanup.resolve();
+    await survivor;
+  }
+  assert.equal(calls, 2, 'both remaining callers share the replacement snapshot');
+  assert.equal(s.status().snapshotVersion, 1);
+  assert.equal(s.get('abandoned'), null);
+  assert.equal(s.get('replacement').id, 'replacement');
+});
 test('write invalidation prevents an older in-flight snapshot from publishing', async (t) => {
   const s = setup(t);
   let release;
