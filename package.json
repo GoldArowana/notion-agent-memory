@@ -18,7 +18,7 @@
     "format:check": "prettier --check .",
     "benchmark": "npm run build && node scripts/benchmark.mjs",
     "pack:local": "npm run build && node scripts/pack.mjs",
-    "test:package": "npm run pack:local && node scripts/package-smoke.mjs"
+    "test:package": "node scripts/package-smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
