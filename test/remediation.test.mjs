@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { NotionClient, schemaProperties } from '../dist/notion/client.js';
 import { rawContainer, decodeRawContainer, rawHash } from '../dist/notion/raw-container.js';
 import { Store } from '../dist/local-store/store.js';
@@ -352,7 +353,8 @@ test('pending lost append is never replayed; exact same-page operator finalizati
   }
 });
 
-test('authority remembers original committed receipt after another client revises current content', async () => {
+test('authority remembers original committed receipt after another client revises current content', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Requires the Linux writer authority');
   const f = fake(),
     store = new Store(':memory:', 'authority'),
     directory = mkdtempSync(join(tmpdir(), 'authority-archive-'));
@@ -460,7 +462,8 @@ test('normal MCP cannot execute direct writes without a coordinator command', as
   );
 });
 
-test('real OS flock serializes processes, releases after SIGKILL and leaves no stale Store owner directory', async () => {
+test('real OS flock serializes processes, releases after SIGKILL and leaves no stale Store owner directory', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Requires the Linux writer authority');
   const directory = mkdtempSync(join(tmpdir(), 'authority-lock-')),
     path = join(directory, 'journal.sqlite');
   const module = new URL('../dist/write/os-lock.js', import.meta.url).href;
@@ -617,7 +620,11 @@ test('legacy helper reads original journal with an old lock present and never ch
   const before = hash();
   const child = spawn(
     process.execPath,
-    ['--import', hook, new URL('../dist/write/legacy-reconcile.js', import.meta.url).pathname],
+    [
+      '--import',
+      pathToFileURL(hook).href,
+      fileURLToPath(new URL('../dist/write/legacy-reconcile.js', import.meta.url)),
+    ],
     { env, stdio: ['pipe', 'pipe', 'pipe'] },
   );
   let output = '';
@@ -641,7 +648,8 @@ test('legacy helper reads original journal with an old lock present and never ch
   }
 });
 
-test('same-revision authority loser is rejected before journaling or any Notion mutation', async () => {
+test('same-revision authority loser is rejected before journaling or any Notion mutation', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Requires the Linux writer authority');
   const f = fake(),
     store = new Store(':memory:', 'race'),
     directory = mkdtempSync(join(tmpdir(), 'authority-race-')),
@@ -680,7 +688,8 @@ test('same-revision authority loser is rejected before journaling or any Notion 
   }
 });
 
-test('crash gap after remote commit is reconciled before a later authority revision', async () => {
+test('crash gap after remote commit is reconciled before a later authority revision', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Requires the Linux writer authority');
   const f = fake(),
     store = new Store(':memory:', 'crash-gap'),
     directory = mkdtempSync(join(tmpdir(), 'authority-gap-')),
@@ -767,7 +776,8 @@ test('raw operation UUID retains the accepted unhyphenated original form and dig
   assert.equal(decodeRawContainer([rawContainer(r)], r.operationId, digest(r)), r.input.markdown);
 });
 
-test('central operation cannot be reconciled, replayed, inspected or finalized by a different original journal', async () => {
+test('central operation cannot be reconciled, replayed, inspected or finalized by a different original journal', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Requires the Linux writer authority');
   const f = fake(),
     store = new Store(':memory:', 'origins'),
     directory = mkdtempSync(join(tmpdir(), 'authority-origin-')),

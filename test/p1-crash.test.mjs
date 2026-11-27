@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -13,6 +13,7 @@ import { recoverArchiveOnly, archiveOnlyOrdering } from '../dist/write/operator-
 import { acquireOsLease } from '../dist/write/os-lock.js';
 import { digest, MemoryError } from '../dist/domain/model.js';
 
+const test = process.platform === 'linux' ? it : it.skip;
 const origin = 'a'.repeat(64);
 const config = {
   writes: true,
@@ -247,7 +248,7 @@ test('archive-only operator recovery strictly binds evidence and remains uncerta
   }
 });
 
-test('operator recovery refuses an ordinary local cache without original authority flock', () => {
+it('operator recovery refuses an ordinary local cache without original authority flock', () => {
   const s = new Store(':memory:', config.binding);
   try {
     assert.throws(() => s.assertAuthorityRecoveryContext(config.binding), { code: 'STORAGE' });
@@ -466,7 +467,7 @@ test('operator-adopted uncertain finalizes only an explicitly inspected original
   assert.equal(f.calls, 0);
 });
 
-test('actual frozen .8 Store/Writer safely read new preparation and refuse pending replay on rollback', async (t) => {
+it('actual frozen .8 Store/Writer safely read new preparation and refuse pending replay on rollback', async (t) => {
   const { Store: OldStore } = await import('./fixtures/legacy-v8-store.mjs');
   const { Writer: OldWriter } = await import('./fixtures/legacy-v8-writer.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'p1-v8-rollback-')),

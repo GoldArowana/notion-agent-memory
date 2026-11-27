@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 const directory = mkdtempSync(join(tmpdir(), 'memory-package-'));
 const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
@@ -13,6 +14,8 @@ try {
     [
       process.env.npm_execpath,
       'install',
+      '--prefix',
+      directory,
       ...(process.env.PACK_SMOKE_OFFLINE === 'true' ? ['--offline'] : []),
       '--ignore-scripts',
       '--no-audit',
@@ -27,14 +30,14 @@ try {
     'Package installation failed; check registry access or npm cache.',
   );
   const packageRoot = join(directory, 'node_modules/notion-memory-mcp');
-  const { runtimePatch } = await import(join(packageRoot, 'dist/version.js'));
+  const { runtimePatch } = await import(pathToFileURL(join(packageRoot, 'dist/version.js')).href);
   assert.equal(runtimePatch, '20261123.1');
   for (const module of [
     'write/authority.js',
     'write/operator-recovery.js',
     'notion/raw-container.js',
   ])
-    await import(join(packageRoot, 'dist', module));
+    await import(pathToFileURL(join(packageRoot, 'dist', module)).href);
   for (const entry of ['write/coordinator-main.js', 'write/legacy-reconcile.js'])
     assert.ok(readFileSync(join(packageRoot, 'dist', entry)).length > 0);
   cpSync('test', join(packageRoot, 'test'), { recursive: true });

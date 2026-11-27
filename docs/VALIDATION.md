@@ -2,6 +2,8 @@
 
 Run `npm ci --ignore-scripts` followed by `npm run check`. This suite covers type checking, formatting, the local SQLite store, synthetic Notion responses, and the stdio transport. Run the complete writer authority suite on Linux with `/usr/bin/flock`.
 
+On Windows, the suite skips Linux writer authority tests and the POSIX signal shutdown test. It still verifies shutdown on EOF. The symlink test skips if Windows declines file symlink creation. The hardlink test runs separately.
+
 - `npm run benchmark` measures local retrieval with synthetic records.
 - `npm run pack:local` builds a tarball and writes its integrity manifest to `artifacts/`. Run it from a clean Git checkout with the complete source committed.
 - `npm run test:package` installs the local tarball into an isolated directory, reruns the offline tests, and performs a stdio handshake. Dependency installation requires registry access or a populated cache.

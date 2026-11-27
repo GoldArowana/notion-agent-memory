@@ -9,7 +9,10 @@ import { join } from 'node:path';
 for (const method of ['eof', 'signal'])
   test(
     `configured process releases cache lock on ${method} without contacting Notion`,
-    { timeout: 8000 },
+    {
+      timeout: 8000,
+      skip: method === 'signal' && process.platform === 'win32' && 'Requires POSIX signal delivery',
+    },
     async (t) => {
       const directory = mkdtempSync(join(tmpdir(), 'memory-lifecycle-')),
         cache = join(directory, 'cache.sqlite');

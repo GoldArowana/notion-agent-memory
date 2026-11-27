@@ -1,4 +1,4 @@
-import test from 'node:test';
+import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -12,6 +12,7 @@ import { authorityAction } from '../dist/write/authority.js';
 import { acquireOsLease } from '../dist/write/os-lock.js';
 import { digest, MemoryError } from '../dist/domain/model.js';
 
+const test = process.platform === 'linux' ? nodeTest : nodeTest.skip;
 const origin = 'a'.repeat(64);
 const config = {
   writes: true,

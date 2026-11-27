@@ -207,25 +207,35 @@ test('equivalent UUID forms resolve to the same cached memory', (t) => {
   assert.equal(s.get(id.replaceAll('-', '').toLowerCase()).id, id);
 });
 
-test('cache file symlinks and hardlinks cannot bypass the owner lock', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'memory-links-')),
-    path = join(dir, 'cache.sqlite'),
-    alias = join(dir, 'alias.sqlite');
-  try {
+for (const [kind, createLink] of [
+  ['symlink', symlinkSync],
+  ['hardlink', linkSync],
+])
+  test(`a cache file ${kind} cannot bypass the owner lock`, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'memory-links-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, 'cache.sqlite');
+    const alias = join(dir, 'alias.sqlite');
     const first = new Store(path, 'one');
     try {
-      symlinkSync(path, alias);
-      assert.throws(() => new Store(alias, 'one'), { code: 'STORAGE' });
-      rmSync(alias);
-      linkSync(path, alias);
+      try {
+        createLink(path, alias);
+      } catch (error) {
+        if (
+          kind === 'symlink' &&
+          process.platform === 'win32' &&
+          ['EPERM', 'EACCES'].includes(error.code)
+        ) {
+          t.skip('Windows file symlink creation requires privileges');
+          return;
+        }
+        throw error;
+      }
       assert.throws(() => new Store(alias, 'one'), { code: 'STORAGE' });
     } finally {
       first.close();
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  });
 
 test('future and unrecognized SQLite schemas are rejected without altering user data', () => {
   for (const future of [true, false]) {
