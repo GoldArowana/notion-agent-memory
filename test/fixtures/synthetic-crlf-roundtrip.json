@@ -1,0 +1,7 @@
+{
+  "expectedMarkdown": "# Synthetic newline verification\r\n\r\nThe text below is test data.\r\n\r\n中文示例和 Unicode 🙂\r\n\r\nRun C:\\Users\\Example\\Tools\\Sync-Notes.ps1 in a disposable example workspace.\r\n\r\n```text\r\nfirst line\r\nsecond line\r\n```\r\n\r\nInline `code` and [example](https://example.invalid).\r\n\r\nBackslash: \\ and literal punctuation: _*[]\r\n\r\nKeep the final newline.\r\n",
+  "actualMarkdown": "# Synthetic newline verification\n\nThe text below is test data.\n\n中文示例和 Unicode 🙂\n\nRun C:\\Users\\Example\\Tools\\Sync-Notes.ps1 in a disposable example workspace.\n\n```text\nfirst line\nsecond line\n```\n\nInline `code` and [example](https://example.invalid).\n\nBackslash: \\ and literal punctuation: _*[]\n\nKeep the final newline.\n",
+  "expectedSha256": "239a7e4483a6030e2b4b1ec54f05bdfd9ba4f4b5dbcfa75eda9a9ab642427f2e",
+  "actualSha256": "373041d3eee127d563a3f04853a57e28dcafc3ff5afb35c4cc9bc0db06691f54",
+  "source": "Synthetic fixture for the CRLF-to-LF normalization boundary."
+}

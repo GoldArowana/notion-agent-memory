@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.3.3
+
+- Enforce terminal operation state before a write reaches the authority. Incomplete terminal receipts fail closed.
+- Add regressions for rejected, completed, and uncertain operations.
+
+## 0.3.2
+
+- Accept schema-valid authority input up to the default 512 KiB limit. Explicit lower limits still apply.
+
+## 0.3.1
+
+- Stage authority operations atomically before remote mutation.
+- Preserve original request bodies and byte-level digests for recovery and verification.

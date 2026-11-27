@@ -1,0 +1,42 @@
+{
+  "name": "notion-memory-mcp",
+  "version": "0.3.3",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Local Notion memory MCP with atomic SQLite snapshots and Chinese BM25 search",
+  "engines": {
+    "node": ">=24.22.1 <25"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/clean.mjs && tsc",
+    "test": "npm run build && node --test --test-concurrency=1 --test-timeout=30000 test/*.test.mjs",
+    "start": "node dist/index.js",
+    "check": "npm run typecheck && npm run format:check && npm test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "benchmark": "npm run build && node scripts/benchmark.mjs",
+    "pack:local": "npm run build && node scripts/pack.mjs",
+    "test:package": "npm run pack:local && node scripts/package-smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "prettier": "3.9.10",
+    "typescript": "7.0.2"
+  },
+  "bin": {
+    "notion-memory-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    ".env.example",
+    "CHANGELOG.md"
+  ]
+}

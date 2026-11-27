@@ -1,0 +1,5 @@
+{
+  "expectedMarkdown": "# 示例同步\n\n请运行 C:\\Users\\Example\\Tools\\Sync-Notes.ps1 并记录结果。\n",
+  "beforeMarkdown": "# 示例同步\n\n请运行 [Sync-Notes.ps1](https://example.invalid/scripts/sync-notes) 并记录结果。\n",
+  "afterMarkdown": "# 示例同步\n\n请运行 `C:\\Users\\Example\\Tools\\Sync-Notes.ps1` 并记录结果。\n"
+}

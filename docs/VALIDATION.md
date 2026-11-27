@@ -1,0 +1,9 @@
+# Validation
+
+Run `npm ci --ignore-scripts` followed by `npm run check`. This suite covers type checking, formatting, the local SQLite store, synthetic Notion responses, and the stdio transport. Run the complete writer authority suite on Linux with `/usr/bin/flock`.
+
+- `npm run benchmark` measures local retrieval with synthetic records.
+- `npm run pack:local` builds a tarball and writes its integrity manifest to `artifacts/`. Run it from a clean Git checkout with the complete source committed.
+- `npm run test:package` installs the local tarball into an isolated directory, reruns the offline tests, and performs a stdio handshake. Dependency installation requires registry access or a populated cache.
+
+Live validation uses a dedicated integration and test data source. Confirm a successful read-only refresh, verify several known record revisions, and compare recall before and after editing a synthetic test record. Verify writes only after configuring the test authority and explicitly enabling its permissions. Inspect the original operation UUID, request receipt, and remote page state together.
