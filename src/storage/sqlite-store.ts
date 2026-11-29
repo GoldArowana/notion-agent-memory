@@ -541,17 +541,20 @@ export class SqliteStore {
     return blocks;
   }
 
-  stats(): { sources: number; blocks: number; media_assets: number; pending_media: number } {
+  stats() {
     const row = this.stmt(
       `SELECT
       (SELECT count(*) FROM sources JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS sources,
       (SELECT count(*) FROM blocks JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS blocks,
+      (SELECT count(*) FROM search_chunks c JOIN chunks_fts_docsize d ON d.id=c.rowid
+        JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS fts_chunks,
       (SELECT count(*) FROM media_assets JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS media_assets,
       (SELECT count(*) FROM media_assets JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active' AND processing_status='pending_mirror' AND mirror_eligible=1) AS pending_media`,
     ).get()!;
     return {
       sources: Number(row.sources),
       blocks: Number(row.blocks),
+      fts_chunks: Number(row.fts_chunks),
       media_assets: Number(row.media_assets),
       pending_media: Number(row.pending_media),
     };

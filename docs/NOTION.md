@@ -1,5 +1,21 @@
 # Connect a Notion data source
 
+## Start fresh under a root page
+
+From a source checkout, install dependencies with `npm ci`. Give the integration access to the intended root and its children. Set `NOTION_TOKEN` and `NOTION_ROOT_ID` in a private `.env` in the working directory or in the process environment. The bootstrap discovers data source IDs. Use a private V2 `KB_CACHE_PATH` on the host that should serve the index.
+
+| Command                                             | Effect                                                                                                                                                                                       |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run notion:bootstrap`                          | Read-only preview. Counts readable notes, skipped records, incomplete collections and existing V2 databases.                                                                                 |
+| `npm run notion:bootstrap -- --apply --keep-legacy` | Provision or reuse the V2 databases, verify the imported notes and warm this host's cache. The original collections stay online.                                                             |
+| `npm run notion:bootstrap -- --apply --write-env`   | Perform the same import, update the two data source assignments in the local `.env`, and move verified legacy collections to Notion Trash. Omit `--write-env` to only print the assignments. |
+
+The primary database is **Memories**. **Media & Sources** and **Entities & Triggers** link to it through native Notion relations. Memories exposes Name, Tier, Status, Importance, Scope, Tags and Source. Kind supports writes from the existing V2 server. An imported note has native readable blocks, the `legacy-import` tag, an episodic or semantic tier, and a Source URL pointing to the original. The source page ID distinguishes two originals with the same title. Run one bootstrap at a time against a given root.
+
+The bootstrap verifies copies before archiving. An unreadable collection, uncertain write, conflicting destination or changed source inventory leaves the originals available for a retry. Malformed Base64, empty pages and recognized test stubs are reported and skipped. Verified reading-view duplicates are skipped. A distinct recoverable reading edition also receives the `legacy-reading` tag. An ambiguous reading projection stays in place for review. Ordinary source pages, unrelated databases and the root's own text blocks stay in place. Existing clients that still use a legacy data source need a separate cutover before its archive. Where those clients are active, start with `--keep-legacy`.
+
+The initial sync builds local SQLite and FTS5. A configured embedding provider is also called and may charge for indexing. Without a configured model, the command reports lexical coverage and skips embedding. It prints `NOTION_DATA_SOURCE_ID` and `KB_EXTRA_DATA_SOURCE_IDS` for use by the V2 runtime. Restart long-lived clients after changing their configuration. [Notion database creation](https://developers.notion.com/reference/create-a-database) · [Data source queries](https://developers.notion.com/reference/query-a-data-source)
+
 ## Configure access
 
 1. Create an internal Notion connection with read-content access and connect it to the intended database. Enable insert-content and update-content capabilities if the agent will create, update, or archive pages.

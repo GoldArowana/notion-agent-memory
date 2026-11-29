@@ -83,6 +83,33 @@ function inTrash(item: Json): boolean {
 class PageUnavailableError extends Error {}
 class QueryLimitError extends Error {}
 
+export async function* notionPages(
+  fetchPage: (cursor: string | null) => Promise<Json>,
+  onLimit?: () => void,
+): AsyncGenerator<Json> {
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const page = await fetchPage(cursor);
+    if (page.request_status && object(page.request_status).type === 'incomplete') {
+      if (object(page.request_status).incomplete_reason !== 'query_result_limit_reached')
+        throw new Error('Notion returned an incomplete query; sync cannot advance');
+      if (!onLimit) throw new QueryLimitError('Notion query exceeded the per-query limit');
+      onLimit();
+    }
+    if (!Array.isArray(page.results) || typeof page.has_more !== 'boolean') {
+      throw new Error('Invalid Notion pagination response');
+    }
+    for (const row of page.results) yield object(row);
+    if (!page.has_more) return;
+    if (typeof page.next_cursor !== 'string' || !page.next_cursor || seen.has(page.next_cursor)) {
+      throw new Error('Notion returned an invalid or repeated pagination cursor');
+    }
+    cursor = page.next_cursor;
+    seen.add(cursor);
+  }
+}
+
 /** Only authoritative page metadata responses can retire a previously indexed page. */
 export function isPageUnavailable(error: unknown): boolean {
   return error instanceof PageUnavailableError;
@@ -162,25 +189,15 @@ class RateLimiter {
   }
 }
 
-export class NotionApiClient {
-  private readonly dataSourceId: string;
-  private readonly rootId: string | undefined;
+type TransportOptions = Pick<ClientOptions, 'token' | 'fetch' | 'now' | 'sleep' | 'random'>;
+
+class NotionTransport {
   private readonly send: typeof fetch;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly random: () => number;
   private readonly limiter: RateLimiter;
-  private readonly sources: Set<string>;
-  private readonly schemas = new Map<string, { properties: PropertySchema; hash: string }>();
-  private readonly actorTypes = new Map<string, ActorKind>();
-
-  constructor(private options: ClientOptions) {
-    this.dataSourceId = normalizeId(options.dataSourceId);
-    this.sources = new Set([
-      this.dataSourceId,
-      ...(options.extraDataSourceIds ?? []).map(normalizeId),
-    ]);
-    this.rootId = options.rootId ? normalizeId(options.rootId) : undefined;
+  constructor(private options: TransportOptions) {
     this.send = options.fetch ?? globalThis.fetch;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -200,7 +217,7 @@ export class NotionApiClient {
     );
   }
 
-  private async request(
+  async request(
     path: string,
     method = 'GET',
     body?: Json,
@@ -267,6 +284,33 @@ export class NotionApiClient {
       }
     }
   }
+}
+
+/** Each client owns its token, retry policy and shared rate-limiter queue. */
+export function createNotionRequest(options: TransportOptions) {
+  const transport = new NotionTransport(options);
+  return transport.request.bind(transport);
+}
+
+export class NotionApiClient {
+  private readonly dataSourceId: string;
+  private readonly rootId: string | undefined;
+  private readonly now: () => number;
+  private readonly sources: Set<string>;
+  private readonly schemas = new Map<string, { properties: PropertySchema; hash: string }>();
+  private readonly actorTypes = new Map<string, ActorKind>();
+  private readonly request: ReturnType<typeof createNotionRequest>;
+
+  constructor(options: ClientOptions) {
+    this.dataSourceId = normalizeId(options.dataSourceId);
+    this.sources = new Set([
+      this.dataSourceId,
+      ...(options.extraDataSourceIds ?? []).map(normalizeId),
+    ]);
+    this.rootId = options.rootId ? normalizeId(options.rootId) : undefined;
+    this.now = options.now ?? Date.now;
+    this.request = createNotionRequest(options);
+  }
 
   private async loadSchema(sourceId: string) {
     if (!this.sources.has(sourceId)) throw new Error('Unknown Notion data source');
@@ -301,33 +345,6 @@ export class NotionApiClient {
 
   private async currentSchema(sourceId = this.dataSourceId): Promise<PropertySchema> {
     return (this.schemas.get(sourceId) ?? (await this.loadSchema(sourceId))).properties;
-  }
-
-  private async *pages(
-    fetchPage: (cursor: string | null) => Promise<Json>,
-    onLimit?: () => void,
-  ): AsyncGenerator<Json> {
-    const seen = new Set<string>();
-    let cursor: string | null = null;
-    for (;;) {
-      const page = await fetchPage(cursor);
-      if (page.request_status && object(page.request_status).type === 'incomplete') {
-        if (object(page.request_status).incomplete_reason !== 'query_result_limit_reached')
-          throw new Error('Notion returned an incomplete query; sync cannot advance');
-        if (!onLimit) throw new QueryLimitError('Notion query exceeded the per-query limit');
-        onLimit();
-      }
-      if (!Array.isArray(page.results) || typeof page.has_more !== 'boolean') {
-        throw new Error('Invalid Notion pagination response');
-      }
-      for (const row of page.results) yield object(row);
-      if (!page.has_more) return;
-      if (typeof page.next_cursor !== 'string' || !page.next_cursor || seen.has(page.next_cursor)) {
-        throw new Error('Notion returned an invalid or repeated pagination cursor');
-      }
-      cursor = page.next_cursor;
-      seen.add(cursor);
-    }
   }
 
   async *listPages(
@@ -375,7 +392,7 @@ export class NotionApiClient {
     const read = (body: Json, cursor: string | null) =>
       this.request(path, 'POST', cursor ? { ...body, start_cursor: cursor } : body);
     try {
-      yield* this.pages((cursor) => read(query, cursor));
+      yield* notionPages((cursor) => read(query, cursor));
       return;
     } catch (error) {
       if (!(error instanceof QueryLimitError)) throw error;
@@ -392,7 +409,7 @@ export class NotionApiClient {
         const window = { timestamp: 'created_time', created_time: { on_or_after: lower } };
         body.filter = query.filter ? { and: [query.filter, window] } : window;
       }
-      for await (const row of this.pages(
+      for await (const row of notionPages(
         (cursor) => read(body, cursor),
         () => {
           capped = true;
@@ -499,7 +516,7 @@ export class NotionApiClient {
       const propertyId = encodeURIComponent(decodeURIComponent(prop.id));
       if (propertyId === '.' || propertyId === '..') throw new Error('Invalid Notion property ID');
       const relation = [];
-      for await (const item of this.pages((cursor) => {
+      for await (const item of notionPages((cursor) => {
         const qs = new URLSearchParams({ page_size: '100' });
         if (cursor) qs.set('start_cursor', cursor);
         return this.request(`pages/${pageId}/properties/${propertyId}?${qs}`);
@@ -623,7 +640,7 @@ export class NotionApiClient {
 
   listChildren(blockId: string): AsyncIterable<Json> {
     const parent = normalizeId(blockId);
-    return this.pages((cursor) => {
+    return notionPages((cursor) => {
       const query = new URLSearchParams({ page_size: '100' });
       if (cursor) query.set('start_cursor', cursor);
       return this.request(`blocks/${parent}/children?${query}`);

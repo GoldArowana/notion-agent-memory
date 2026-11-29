@@ -161,7 +161,13 @@ test('single-page incremental refresh preserves unaffected FTS rows and cascades
       .map((row) => row.id),
     [id(1)],
   );
-  assert.deepEqual(store.stats(), { sources: 2, blocks: 3, media_assets: 0, pending_media: 0 });
+  assert.deepEqual(store.stats(), {
+    sources: 2,
+    blocks: 3,
+    fts_chunks: 5,
+    media_assets: 0,
+    pending_media: 0,
+  });
   assert.deepEqual(store.search({ query: 'nested root' }), []);
   assert.equal(store.search({ query: 'marker' })[0].block_id, other.blocks[0].block_id);
   const withMedia = page(3, ['cascadeprobe']);

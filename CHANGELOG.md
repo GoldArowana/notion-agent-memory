@@ -2,6 +2,8 @@
 
 ## 2.0.0 (unreleased)
 
+- Add `npm run notion:bootstrap` to preview a root, provision linked V2 databases, import readable legacy notes and warm a local search index.
+
 - Add progressive recall, on-demand visual expansion, context and time reminders, and multi-hop associative retrieval. Schema 8 records provenance, enforces trust boundaries for core memories and reminders, and recognizes independently attributable human edits.
 
 - Add core, episodic, semantic and procedural memory with temporal recall, local access reinforcement, versioned belief lineage and evidence-linked consolidation. Schema 7 upgrades V2 caches in place. Five memory tools and three authenticated REST routes share the existing knowledge service.

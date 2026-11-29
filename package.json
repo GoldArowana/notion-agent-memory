@@ -4,13 +4,21 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "imports": {
+    "#runtime/*": {
+      "types": "./src/*.ts",
+      "default": "./dist/*.js"
+    }
+  },
   "description": "Local MCP server for a searchable, block-level multimodal Notion knowledge base",
   "engines": {
     "node": ">=24.22.1"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "build": "node scripts/clean.mjs && tsc && node scripts/build-vector-kernel.mjs",
+    "prenotion:bootstrap": "npm run build",
+    "notion:bootstrap": "node scripts/bootstrap-fresh-notion.ts",
     "bench:vector": "node scripts/bench-vector.mjs",
     "bench:ppr": "node scripts/bench-ppr.mjs",
     "test": "npm run build && node --test --test-timeout=30000 \"test/**/*.test.mjs\"",

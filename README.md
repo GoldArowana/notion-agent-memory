@@ -11,7 +11,9 @@ npm ci
 npm run build
 ```
 
-Create a Notion connection with access to your database. Copy `.env.example` to a private `.env` file, enter the token and the **data source ID**, then start the stdio server.
+To start from a root page, set `NOTION_TOKEN` and `NOTION_ROOT_ID` and run `npm run notion:bootstrap` for a read-only preview. The bootstrap can provision three linked databases and import readable legacy notes. [Fresh-start commands](docs/NOTION.md#start-fresh-under-a-root-page)
+
+To use an existing database, create a Notion connection with access to it. Copy `.env.example` to a private `.env` file, enter the token and the **data source ID**, then start the stdio server.
 
 ```sh
 node --env-file=.env dist/index.js
