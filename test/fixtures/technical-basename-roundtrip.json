@@ -1,4 +1,0 @@
-{
-  "expectedMarkdown": "# 示例工作区\n\n先阅读AGENTS.md中的示例说明，再用 refresh_memory 刷新。\n",
-  "beforeMarkdown": "# 示例工作区\n\n先阅读[AGENTS.md](https://example.invalid/docs/agents)中的示例说明，再用 refresh_memory 刷新。\n"
-}

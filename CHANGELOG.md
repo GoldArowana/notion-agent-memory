@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.0 (unreleased)
+
+- Introduce the V2 knowledge base with native Notion blocks, a local SQLite block and media index, and a new `kb_*` MCP tool interface.
+- Start with a separate V2 cache. The 0.x runtime, its journal format, and its private service adapters belong to the previous architecture.
+
 ## 0.3.3
 
 - Enforce terminal operation state before a write reaches the authority. Incomplete terminal receipts fail closed.

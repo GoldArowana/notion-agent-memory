@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const dataSource = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
+const readTools = ['kb_get_page', 'kb_search', 'kb_status', 'kb_sync'];
+
+async function launch(t, writable) {
+  const dir = await mkdtemp(join(tmpdir(), 'notion-mcp-'));
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      new URL('./mcp-notion.mjs', import.meta.url).href,
+      fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+    ],
+    {
+      env: {
+        ...process.env,
+        NOTION_TOKEN: 'fixture-token',
+        NOTION_ROOT_ID: '',
+        NOTION_DATA_SOURCE_ID: dataSource,
+        KB_CACHE_PATH: join(dir, 'nested', 'kb.sqlite'),
+        KB_ENABLE_WRITES: String(writable),
+      },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  const closed = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-2000);
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(async () => {
+    child.stdin.end();
+    const timer = setTimeout(() => child.kill(), 3000);
+    try {
+      const [code] = await closed;
+      assert.equal(code, 0, stderr);
+    } finally {
+      clearTimeout(timer);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  let id = 0;
+  function send(message) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  }
+  async function rpc(method, params = {}) {
+    const requestId = ++id;
+    send({ id: requestId, method, params });
+    for (;;) {
+      const line = await lines.next();
+      assert.equal(line.done, false, 'MCP exited before answering: ' + stderr);
+      const message = JSON.parse(line.value);
+      if (message.id === requestId) return message;
+    }
+  }
+  return { rpc, send };
+}
+
+function unpack(reply) {
+  assert.ok(!reply.error, JSON.stringify(reply.error));
+  assert.ok(!reply.result.isError, JSON.stringify(reply.result.content));
+  return JSON.parse(reply.result.content[0].text);
+}
+
+test('modern stdio discovery exposes four tools in read-only mode and rejects a direct write', async (t) => {
+  const { rpc } = await launch(t, false);
+  const _meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const listed = await rpc('tools/list', { _meta });
+  assert.deepEqual(
+    listed.result?.tools.map((entry) => entry.name).sort(),
+    readTools,
+    JSON.stringify(listed),
+  );
+  const status = unpack(await rpc('tools/call', { _meta, name: 'kb_status', arguments: {} }));
+  assert.equal(status.writes_enabled, false);
+  assert.equal(status.data_source_id, dataSource);
+  const blocked = await rpc('tools/call', {
+    _meta,
+    name: 'kb_create_page',
+    arguments: { operation_id: randomUUID(), title: 'Blocked' },
+  });
+  assert.ok(blocked.error || blocked.result?.isError);
+});
+
+test('legacy stdio client negotiates and exercises all seven tools against native Notion payloads', async (t) => {
+  const { rpc, send } = await launch(t, true);
+  const init = await rpc('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'test', version: '1' },
+  });
+  assert.equal(init.result?.protocolVersion, '2025-11-25', JSON.stringify(init));
+  send({ method: 'notifications/initialized' });
+  const { result } = await rpc('tools/list');
+  assert.deepEqual(
+    result.tools.map((entry) => entry.name).sort(),
+    [...readTools, 'kb_create_page', 'kb_update_page', 'kb_archive_page'].sort(),
+  );
+  const call = async (name, args = {}) =>
+    unpack(await rpc('tools/call', { name, arguments: args }));
+  assert.equal((await call('kb_status')).writes_enabled, true);
+  const create = {
+    operation_id: randomUUID(),
+    title: 'Analysis',
+    blocks: [
+      { type: 'heading_2', text: 'Observations' },
+      { type: 'image', url: 'https://example.org/plot.png', caption: 'spectrogram' },
+    ],
+  };
+  const created = await call('kb_create_page', create);
+  assert.equal(created.cache_refreshed, true);
+  assert.deepEqual(await call('kb_create_page', create), created);
+  const page_id = created.page_id;
+  const sync = await call('kb_sync', { force_full: true });
+  assert.equal(sync.indexed, 1);
+  const [match] = await call('kb_search', { query: 'spectrogram', modality: 'image' });
+  assert.equal(match.page_id, page_id);
+  assert.equal(match.url.split('#')[1], match.block_id.replaceAll('-', ''));
+  const view = await call('kb_get_page', { page_id });
+  assert.match(view.markdown, /## Observations/);
+  assert.equal(view.media_assets[0].block_id, match.block_id);
+  const guard = { page_id, expected_content_hash: view.source.content_hash };
+  const empty = await rpc('tools/call', {
+    name: 'kb_update_page',
+    arguments: { ...guard, operation_id: randomUUID(), blocks: [] },
+  });
+  assert.ok(empty.error || empty.result?.isError);
+  const update = {
+    ...guard,
+    operation_id: randomUUID(),
+    blocks: [{ type: 'quote', text: 'new finding' }],
+  };
+  const changed = await call('kb_update_page', update);
+  assert.equal(changed.cache_refreshed, true);
+  assert.deepEqual(await call('kb_update_page', update), changed);
+  const after = await call('kb_get_page', { page_id });
+  assert.match(after.markdown, /> new finding/);
+  assert.equal(after.media_assets.length, 1);
+  const archive = {
+    page_id,
+    operation_id: randomUUID(),
+    expected_content_hash: after.source.content_hash,
+  };
+  const archived = await call('kb_archive_page', archive);
+  assert.deepEqual(await call('kb_archive_page', archive), archived);
+  assert.deepEqual(await call('kb_search', { query: 'spectrogram' }), []);
+});
