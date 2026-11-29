@@ -4,6 +4,9 @@ import { request } from 'node:http';
 import test from 'node:test';
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { DefinitiveWriteError, OperationConflictError } from '../dist/domain/types.js';
+import { MemoryReviewRequiredError } from '../dist/service/memory-lifecycle.js';
+import { createMcpServer } from '../dist/mcp/server.js';
 import { loadHttpConfig } from '../dist/transports/http-config.js';
 import { startHttpDaemon } from '../dist/transports/http-server.js';
 
@@ -205,4 +208,179 @@ test('shutdown drains a capture already accepted and stops listening for new wor
   assert.equal(receipt.status, 200);
   assert.deepEqual(await receipt.json(), { operation_id });
   await stopping;
+});
+
+test('memory REST uses strict MCP schemas, scoped write permission and bearer authentication on every route', async (t) => {
+  const observed = [];
+  const memory = Object.fromEntries(
+    ['bootstrap', 'recall', 'remember'].map((method) => [
+      method,
+      (input) => {
+        observed.push(method);
+        return { method, input };
+      },
+    ]),
+  );
+  const enabled = await daemon(t, { memory, enableMemoryWrites: true });
+  const readonly = await daemon(t, { memory });
+  const update = { text: 'Memory fact', operation_id: randomUUID(), memory_tier: 'semantic' };
+  async function call(base, method, input, headers = auth) {
+    const result = await fetch(base + '/api/v1/memory/' + method, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const body = await result.text();
+    return { status: result.status, body: body && JSON.parse(body) };
+  }
+  for (const [method, input] of [
+    ['bootstrap', { max_tokens: 8 }],
+    ['recall', { query: 'memory', tiers: ['core'] }],
+    ['remember', update],
+  ]) {
+    assert.equal((await call(enabled.base, method, input, {})).status, 401);
+    assert.deepEqual(await call(enabled.base, method, input), {
+      status: 200,
+      body: { method, input },
+    });
+    assert.equal(
+      (await call(enabled.base, method, { ...input, unknown_key: 'invalid' })).status,
+      400,
+    );
+  }
+  assert.equal((await call(readonly.base, 'remember', update)).status, 403);
+  assert.equal(
+    (await call(readonly.base, 'recall', { query: 'memory', reinforce: false })).status,
+    200,
+  );
+  for (const [method, input] of [
+    ['bootstrap', { max_tokens: 0 }],
+    ['recall', { query: ' ', tiers: [] }],
+    ['recall', { query: 'q', as_of_iso: '2026-11-29T00:00:00' }],
+    ['remember', { ...update, importance: 1.1 }],
+    ['remember', { ...update, media_url: 'https://example.org/temporary?signature=expired' }],
+    ['remember', { ...update, epistemic_status: 'archived' }],
+    ['remember', { ...update, resolution: 'supersede' }],
+    ['remember', { ...update, target_page_id: randomUUID() }],
+    ['remember', { ...update, asset_id: 'asset-ref', media_url: 'https://example.org/media' }],
+  ])
+    assert.equal((await call(enabled.base, method, input)).status, 400);
+  assert.deepEqual(observed, ['bootstrap', 'recall', 'remember', 'recall']);
+  const predecessor = randomUUID(),
+    replacement = randomUUID();
+  const review = await daemon(t, {
+    memory: {
+      ...memory,
+      remember() {
+        throw new MemoryReviewRequiredError(predecessor, replacement);
+      },
+    },
+    enableMemoryWrites: true,
+  });
+  const partial = await call(review.base, 'remember', update);
+  assert.equal(partial.status, 409);
+  assert.deepEqual(
+    [partial.body.code, partial.body.predecessor_page_id, partial.body.replacement_page_id],
+    ['memory_review_required', predecessor, replacement],
+  );
+  for (const [error, code] of [
+    [new DefinitiveWriteError('private upstream detail'), 422],
+    [new OperationConflictError('private upstream detail'), 409],
+    [new z.ZodError([{ code: 'custom', path: [], message: 'private upstream detail' }]), 502],
+  ]) {
+    const failing = await daemon(t, {
+      memory: {
+        ...memory,
+        remember() {
+          throw error;
+        },
+      },
+      enableMemoryWrites: true,
+    });
+    const result = await call(failing.base, 'remember', update);
+    assert.equal(result.status, code);
+    assert.doesNotMatch(result.body.error, /private upstream detail/);
+  }
+});
+
+test('memory MCP enforces the same resolution and write gates before calling lifecycle methods', async (t) => {
+  const calls = [];
+  const memory = {
+    remember(input) {
+      calls.push('remember');
+      return input;
+    },
+    supersede(input) {
+      calls.push('supersede');
+      return input;
+    },
+    consolidateMemories(input) {
+      calls.push('consolidate');
+      return input;
+    },
+  };
+  const writable = await daemon(t, { mcpFactory: () => createMcpServer({}, true, memory) });
+  const readonly = await daemon(t, { mcpFactory: () => createMcpServer({}, false, memory) });
+  async function rpc(base, name, args) {
+    const version = '2026-07-28';
+    const method = 'tools/call';
+    const result = await fetch(base + '/mcp', {
+      method: 'POST',
+      headers: {
+        ...auth,
+        Accept: 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+        'Mcp-Protocol-Version': version,
+        'Mcp-Method': method,
+        'Mcp-Name': name,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method,
+        params: {
+          name,
+          arguments: args,
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': version,
+            'io.modelcontextprotocol/clientInfo': { name: 'agent', version: '1' },
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
+    });
+    const body = await result.json();
+    return body;
+  }
+  const observation = {
+    operation_id: randomUUID(),
+    text: 'Updated default',
+    resolution: 'merge',
+    target_page_id: randomUUID(),
+  };
+  const commit = { dry_run: false, operation_id: randomUUID() };
+  for (const [base, name, args] of [
+    [writable.base, 'memory_remember', { ...observation, auto_reconcile: true }],
+    [writable.base, 'memory_consolidate', { dry_run: false }],
+    [readonly.base, 'memory_consolidate', commit],
+    [readonly.base, 'memory_remember', observation],
+  ]) {
+    const response = await rpc(base, name, args);
+    assert.ok(response.error || response.result?.isError, JSON.stringify(response));
+  }
+  for (const [base, name, args] of [
+    [writable.base, 'memory_remember', observation],
+    [
+      writable.base,
+      'memory_supersede',
+      { operation_id: randomUUID(), text: 'Replacement', old_page_id: observation.target_page_id },
+    ],
+    [readonly.base, 'memory_consolidate', { dry_run: true }],
+    [writable.base, 'memory_consolidate', commit],
+  ]) {
+    const response = await rpc(base, name, args);
+    assert.ok(!response.error && !response.result?.isError, JSON.stringify(response));
+    assert.deepEqual(JSON.parse(response.result.content[0].text), args);
+  }
+  assert.deepEqual(calls, ['remember', 'supersede', 'consolidate', 'consolidate']);
 });

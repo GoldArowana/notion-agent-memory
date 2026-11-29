@@ -18,6 +18,20 @@ Use `KB_EXTRA_DATA_SOURCE_IDS` for additional sources. Bare UUIDs have role `gen
 
 The cache holds page text, file URLs, and mutation receipts. Give the server a private directory on a local disk where SQLite can create the database and its WAL side files. Use a single writer service for a given workflow. Separate host caches have separate operation ledgers.
 
+### Optional properties for agent memory
+
+Add these columns if people should inspect or edit cognitive metadata in Notion. Column names are matched case-insensitively. Dedicated property names take precedence over the aliases. The cache stores fields without a compatible property and upgrades existing pages automatically. Existing media pages default to episodic memories, other ordinary pages to semantic facts, and inferred notes to hypotheses. New HTTP quick captures default to episodes.
+
+| Notion property                            | Type             | Stored value                                                               |
+| ------------------------------------------ | ---------------- | -------------------------------------------------------------------------- |
+| `Tier` or `Type`                           | Select           | `core`, `episodic`, `semantic`, or `procedural`                            |
+| `Epistemic Status` or `Status`             | Select or Status | `fact`, `preference`, `hypothesis`, `episode`, `superseded`, or `archived` |
+| `Importance` and `Confidence`              | Number           | Each ranges from 0 to 1                                                    |
+| `Occurred At`, `Valid From`, `Valid Until` | Date             | Event time and validity interval. Date-only values are interpreted in UTC. |
+| `Superseded By`                            | Relation         | A single replacement page                                                  |
+
+For a native Status column, create the desired status choices including `superseded` in Notion first. A `Type` or `Status` workflow unrelated to memory can keep its existing choices. Replacements also leave human-readable lineage in the page body. Access counts, last recall time and operation receipts live in SQLite. To share those local fields across clients, connect them to the same daemon. [Recall, supersession and reflection](MEMORY.md)
+
 ### Recommended three-database layout
 
 Create the three databases under the same root page and connect the integration to all three. Use **Sources** as the hub. The following relation column names are examples you can create in Notion.
@@ -129,6 +143,8 @@ node --env-file=/absolute/private/path/http.env dist/index.js
 | `POST /api/v1/capture`  | Send the same bearer credential and `Content-Type: application/json`. The server requires write access and a JSON body up to 1 MiB.                                                                                                             |
 | `POST /webhooks/notion` | Configure the verification file during registration and then the signing secret as described above. The route checks `X-Notion-Signature` against the original request bytes once registered. Notion sends this request without a bearer token. |
 | `GET /healthz`          | Returns `{"status":"ok"}` for a live daemon. Use authenticated `kb_status` to inspect source sync, queue state and embedding coverage.                                                                                                          |
+
+POST to `/api/v1/memory/bootstrap`, `/api/v1/memory/recall`, and `/api/v1/memory/remember` with the same bearer credential and JSON content type. Only remember changes Notion. Recall can increment local access counters. [Memory API and example request](MEMORY.md#use-the-http-api)
 
 For external clients, terminate TLS on a reverse proxy and bind the daemon to loopback. Set `KB_HTTP_PUBLIC_ORIGIN` to the exact external HTTPS origin including its nondefault port, if any. Forward the original `Host`, `Origin`, `Authorization` and `X-Notion-Signature` headers and preserve the webhook body bytes. The daemon validates the actual `Host` and any supplied `Origin`. In an Nginx TLS server block the upstream location can use the following settings.
 

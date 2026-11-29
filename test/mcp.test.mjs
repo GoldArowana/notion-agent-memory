@@ -23,6 +23,9 @@ const readTools = [
   'kb_search',
   'kb_status',
   'kb_sync',
+  'memory_bootstrap',
+  'memory_consolidate',
+  'memory_recall',
 ];
 
 async function launch(t, writable) {
@@ -90,7 +93,7 @@ function unpack(reply) {
   return JSON.parse(reply.result.content[0].text);
 }
 
-test('modern stdio discovery exposes eleven tools in read-only mode and rejects a direct write', async (t) => {
+test('modern stdio exposes fourteen tools in read-only mode and rejects remote writes', async (t) => {
   const { rpc } = await launch(t, false);
   const _meta = {
     'io.modelcontextprotocol/protocolVersion': '2026-07-28',
@@ -127,9 +130,23 @@ test('modern stdio discovery exposes eleven tools in read-only mode and rejects 
     arguments: { operation_id: randomUUID(), title: 'Blocked' },
   });
   assert.ok(blocked.error || blocked.result?.isError);
+  const bootstrap = await rpc('tools/call', {
+    _meta,
+    name: 'memory_bootstrap',
+    arguments: { max_tokens: 32 },
+  });
+  assert.ok(unpack(bootstrap).tokens_used <= 32);
+  const preview = await rpc('tools/call', { _meta, name: 'memory_consolidate', arguments: {} });
+  assert.equal(unpack(preview).dry_run, true);
+  const denied = await rpc('tools/call', {
+    _meta,
+    name: 'memory_consolidate',
+    arguments: { dry_run: false, operation_id: randomUUID() },
+  });
+  assert.ok(denied.error || denied.result?.isError);
 });
 
-test('legacy stdio client discovers sixteen tools and exercises page and graph operations against native Notion payloads', async (t) => {
+test('legacy stdio client discovers twenty-one tools and exercises page and graph operations against native Notion payloads', async (t) => {
   const { rpc, send } = await launch(t, true);
   const init = await rpc('initialize', {
     protocolVersion: '2025-11-25',
@@ -148,6 +165,8 @@ test('legacy stdio client discovers sixteen tools and exercises page and graph o
       'kb_update_page',
       'kb_append_blocks',
       'kb_archive_page',
+      'memory_remember',
+      'memory_supersede',
     ].sort(),
   );
   const call = async (name, args = {}) =>

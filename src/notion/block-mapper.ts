@@ -8,12 +8,18 @@ import {
   type Kind,
   type MediaAsset,
   type Modality,
-  type PageFields,
+  type NativeCreateFields,
   type PageSnapshot,
 } from '../domain/types.js';
 
 import { nativeRichText, nodeFromNative, plainSpans, type AstBlock, type AstSpan } from './ast.js';
 import { renderBlockFragment } from './markdown-codec.js';
+import {
+  memoryColumns,
+  readMemoryProperties,
+  writeMemoryProperties,
+  type MemoryColumns,
+} from './memory-properties.js';
 
 type JsonObject = Record<string, unknown>;
 const kinds: ReadonlySet<string> = new Set(KINDS);
@@ -71,6 +77,7 @@ export interface PropertySchema {
   kind?: Column;
   scope?: Column;
   tags?: Column;
+  memory?: MemoryColumns;
 }
 
 export function validateSchema(dataSource: unknown): PropertySchema {
@@ -100,6 +107,8 @@ export function validateSchema(dataSource: unknown): PropertySchema {
     }
     schema[field] = column;
   }
+  const memory = memoryColumns(record(record(dataSource).properties));
+  if (Object.keys(memory).length) schema.memory = memory;
   return schema;
 }
 
@@ -107,13 +116,19 @@ function textSpans(text: string): AstSpan[] {
   return text ? [{ type: 'text', text }] : [];
 }
 
-export function toNotionProperties(fields: PageFields, schema: PropertySchema): JsonObject {
+export function toNotionProperties(
+  fields: NativeCreateFields,
+  schema: PropertySchema,
+  previous?: JsonObject,
+): JsonObject {
   const pairs: [string, unknown][] = [];
   if (fields.title !== undefined)
     pairs.push([schema.title, { title: nativeRichText(textSpans(fields.title)) }]);
   for (const field of ['kind', 'scope', 'tags'] as const) {
     if (fields[field] === undefined) continue;
     const column = schema[field];
+    if (!column && field === 'scope' && fields.scope === '' && fields.allowMissingEmptyScope)
+      continue;
     if (!column)
       throw new Error(`Add a ${field} property to the data source before writing ${field}.`);
     if (field === 'tags') {
@@ -128,6 +143,8 @@ export function toNotionProperties(fields: PageFields, schema: PropertySchema): 
       ]);
     }
   }
+  if (schema.memory)
+    pairs.push(...Object.entries(writeMemoryProperties(fields, schema.memory, previous)));
   return Object.fromEntries(pairs);
 }
 
@@ -315,6 +332,8 @@ export function mapPage(
       tags,
       source_url: string(page.url) || 'https://www.notion.so/' + page_id.replaceAll('-', ''),
       status,
+      ...(string(page.created_time) ? { created_time: string(page.created_time) } : {}),
+      ...readMemoryProperties(properties, schema.memory ?? {}),
       last_edited_time: string(page.last_edited_time),
       content_hash,
       synced_at: syncedAt,

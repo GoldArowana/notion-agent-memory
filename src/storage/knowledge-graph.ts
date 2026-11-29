@@ -2,10 +2,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { transaction } from './transaction.js';
 import { canonicalHash, normalizeId, type Block, type Source } from '../domain/types.js';
 
-export const graphSchema = `
+export function edgeSchema(cognitive: boolean) {
+  return `
   CREATE TABLE knowledge_edges (
     edge_id TEXT PRIMARY KEY, from_page_id TEXT NOT NULL REFERENCES sources(page_id) ON DELETE CASCADE,
-    to_page_id TEXT NOT NULL, edge_type TEXT NOT NULL CHECK(edge_type IN ('property_relation','inline_mention','parent_page','backlink')),
+    to_page_id TEXT NOT NULL, edge_type TEXT NOT NULL CHECK(edge_type IN ('property_relation','inline_mention','parent_page','backlink'${cognitive ? ",'supersedes','contradicts','derived_from_episode','reinforces'" : ''})),
     property_name TEXT, source_block_id TEXT, snippet TEXT,
     FOREIGN KEY(source_block_id,from_page_id) REFERENCES blocks(block_id,page_id) ON DELETE CASCADE
   ) STRICT;
@@ -13,9 +14,12 @@ export const graphSchema = `
   CREATE INDEX edges_to ON knowledge_edges(to_page_id);
   CREATE INDEX edges_by_block ON knowledge_edges(source_block_id) WHERE source_block_id IS NOT NULL;
 `;
+}
+export const graphSchema = edgeSchema(false);
 
 type NativeBlock = Pick<Block, 'block_id' | 'rich_metadata'>;
-type EdgeType = 'property_relation' | 'inline_mention' | 'parent_page' | 'backlink';
+export type CognitiveEdge = 'supersedes' | 'contradicts' | 'derived_from_episode' | 'reinforces';
+type EdgeType = 'property_relation' | 'inline_mention' | 'parent_page' | 'backlink' | CognitiveEdge;
 export interface GraphEdge {
   edge_id: string;
   from_page_id: string;
@@ -182,9 +186,9 @@ export class KnowledgeGraph {
       );
     }
     const remove = this.stmt('DELETE FROM knowledge_edges WHERE edge_id=?');
-    for (const row of this.stmt('SELECT edge_id FROM knowledge_edges WHERE from_page_id=?').all(
-      pageId,
-    )) {
+    for (const row of this.stmt(
+      "SELECT edge_id FROM knowledge_edges WHERE from_page_id=? AND edge_type IN ('property_relation','inline_mention','parent_page','backlink')",
+    ).all(pageId)) {
       if (!desired.has(String(row.edge_id))) remove.run(row.edge_id!);
     }
     return desired.size;

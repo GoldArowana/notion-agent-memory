@@ -2,6 +2,8 @@
 
 ## 2.0.0 (unreleased)
 
+- Add core, episodic, semantic and procedural memory with temporal recall, local access reinforcement, versioned belief lineage and evidence-linked consolidation. Schema 7 upgrades V2 caches in place. Five memory tools and three authenticated REST routes share the existing knowledge service.
+
 - Search text and media with multilingual BM25, optional embeddings, graph-aware reciprocal rank fusion and optional reranking. Schema 6 indexes only changed passages and retains their citations. Review possible duplicates or contradictions before creating a page.
 - Serve Streamable HTTP MCP, authenticated quick capture, signed Notion events and health on one port. Stdio clients can keep their existing configuration.
 

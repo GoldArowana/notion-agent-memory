@@ -8,6 +8,7 @@ import {
   validateSchema,
 } from '../dist/notion/block-mapper.js';
 import { nativeBlock } from '../dist/notion/ast.js';
+import { clearedMemoryProperties } from '../dist/notion/memory-properties.js';
 import { parseMarkdown } from '../dist/notion/markdown-codec.js';
 
 const toNotionBlock = (input) => nativeBlock(contentBlockToAst(input));
@@ -85,6 +86,157 @@ test('maps native page metadata and writes only the supplied fields, including a
   assert.equal(
     mapPage({ ...rawPage, in_trash: true }, database, schema, [], []).source.status,
     'archived',
+  );
+});
+
+test('native memory columns round trip with timestamps and a single replacement relation', () => {
+  const cognitive = validateSchema({
+    properties: {
+      Name: { type: 'title' },
+      Type: { type: 'select' },
+      Status: { type: 'status', status: { options: [{ name: 'Fact' }, { name: 'Superseded' }] } },
+      Importance: { type: 'number' },
+      Confidence: { type: 'number' },
+      'Occurred At': { type: 'date' },
+      'Valid From': { type: 'date' },
+      'Valid Until': { type: 'date' },
+      'Superseded By': { type: 'relation' },
+    },
+  });
+  const fields = {
+    memory_tier: 'procedural',
+    epistemic_status: 'superseded',
+    importance: 0,
+    confidence: 1,
+    occurred_at: '2026-11-24',
+    valid_from: '2026-10-29T01:08:00+08:00',
+    valid_until: when,
+    superseded_by_page_id: block,
+  };
+  const native = toNotionProperties(fields, cognitive);
+  assert.deepEqual(native, {
+    Type: { select: { name: 'procedural' } },
+    Status: { status: { name: 'Superseded' } },
+    Importance: { number: 0 },
+    Confidence: { number: 1 },
+    'Occurred At': { date: { start: '2026-11-24T00:00:00.000Z' } },
+    'Valid From': { date: { start: when } },
+    'Valid Until': { date: { start: when } },
+    'Superseded By': { relation: [{ id: block }] },
+  });
+  const properties = Object.fromEntries(
+    Object.entries(native).map(([name, entry]) => [
+      name,
+      { type: Object.keys(entry)[0], ...entry },
+    ]),
+  );
+  const snapshot = mapPage(
+    { ...rawPage, created_time: when, properties },
+    database,
+    cognitive,
+    [],
+    [],
+  );
+  assert.equal(snapshot.source.status, 'active');
+  assert.equal(snapshot.source.created_time, when);
+  assert.deepEqual(
+    Object.fromEntries(Object.keys(fields).map((key) => [key, snapshot.source[key]])),
+    { ...fields, occurred_at: '2026-11-24T00:00:00.000Z', valid_from: when },
+  );
+  assert.deepEqual(snapshot.source.raw_properties, properties);
+  assert.deepEqual(toNotionProperties(fields, cognitive, properties), {});
+  assert.deepEqual(
+    toNotionProperties(
+      { superseded_by_page_id: block.replaceAll('-', '').toUpperCase() },
+      cognitive,
+      properties,
+    ),
+    {},
+  );
+  assert.deepEqual(
+    toNotionProperties({ valid_until: null, superseded_by_page_id: null }, cognitive, properties),
+    { 'Valid Until': { date: null }, 'Superseded By': { relation: [] } },
+  );
+  assert.throws(() => toNotionProperties({ epistemic_status: 'preference' }, cognitive), /option/);
+  assert.throws(() => toNotionProperties({ importance: NaN }, cognitive), /importance/);
+  assert.throws(() => toNotionProperties({ occurred_at: '2026-02-30' }, cognitive), /ISO/);
+});
+
+test('only an explicit human clear of the same native column resets a previous memory value', () => {
+  const before = {
+    Tier: { id: 't', type: 'select', select: { name: 'Core' } },
+    Status: { id: 's', type: 'select', select: { name: 'Hypothesis' } },
+    'Valid From': { id: 'start', type: 'date', date: { start: '2026-11-24' } },
+    'Occurred At': { id: 'at', type: 'date', date: { start: '2026-11-25' } },
+  };
+  const after = {
+    Type: { id: 't', type: 'select', select: null },
+    Status: { id: 's', type: 'select', select: null },
+    'Valid From': { id: 'start', type: 'date', date: null },
+    'Occurred At': { id: 'another-column', type: 'date', date: null },
+  };
+  assert.deepEqual(clearedMemoryProperties(before, after), [
+    'memory_tier',
+    'epistemic_status',
+    'valid_from',
+  ]);
+  assert.deepEqual(clearedMemoryProperties(after, after), []);
+  assert.deepEqual(clearedMemoryProperties(before, {}), []);
+  assert.deepEqual(
+    clearedMemoryProperties({ Type: { id: 't', type: 'select', select: { name: 'Book' } } }, after),
+    [],
+  );
+});
+
+test('a colliding Type, Status or incompatible property leaves a legacy source intact', () => {
+  const legacy = validateSchema({
+    properties: {
+      Name: { type: 'title' },
+      Type: { type: 'select', select: { options: [{ name: 'Paper' }, { name: 'Book' }] } },
+      Status: {
+        type: 'status',
+        status: { options: [{ name: 'To do' }, { name: 'Done' }, { name: 'Archived' }] },
+      },
+      Importance: { type: 'formula' },
+      Confidence: { type: 'rich_text' },
+      'Valid From': { type: 'created_time' },
+    },
+  });
+  assert.deepEqual(legacy, { title: 'Name' });
+  assert.deepEqual(
+    toNotionProperties(
+      { memory_tier: 'episodic', epistemic_status: 'episode', importance: 0.8 },
+      legacy,
+    ),
+    {},
+  );
+  const both = validateSchema({
+    properties: {
+      Name: { type: 'title' },
+      Type: { type: 'select' },
+      Tier: { type: 'select' },
+      'Epistemic Status': { type: 'select' },
+      Status: { type: 'status' },
+    },
+  });
+  assert.deepEqual(toNotionProperties({ memory_tier: 'core', epistemic_status: 'fact' }, both), {
+    Tier: { select: { name: 'core' } },
+    'Epistemic Status': { select: { name: 'fact' } },
+  });
+});
+
+test('memory creates override template scopes and permit only an empty scope on a title-only notebook', () => {
+  const plain = validateSchema({ properties: { Name: { type: 'title' } } });
+  const scoped = validateSchema({
+    properties: { Name: { type: 'title' }, Scope: { type: 'select' } },
+  });
+  const intent = { scope: '', allowMissingEmptyScope: true };
+  assert.deepEqual(toNotionProperties(intent, plain), {});
+  assert.deepEqual(toNotionProperties(intent, scoped), { Scope: { select: null } });
+  assert.throws(() => toNotionProperties({ ...intent, scope: 'other-team' }, plain), /Add a scope/);
+  assert.throws(
+    () => toNotionProperties({ scope: '', memory_tier: 'episodic' }, plain),
+    /Add a scope/,
   );
 });
 

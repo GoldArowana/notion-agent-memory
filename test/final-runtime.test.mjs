@@ -15,6 +15,75 @@ async function post(origin, path, body, headers = {}) {
   return { status: response.status, raw };
 }
 
+test('quick capture marks new episodes in a plain Notion schema and replays pre-cognitive receipts verbatim', async (t) => {
+  const f = await finalFixture(t);
+  const app = await f.launch({ http: true, models: false });
+  const auth = { authorization: 'Bearer ' + f.token };
+  const original = {
+    operation_id: randomUUID(),
+    title: 'Existing capture',
+    markdown: 'Original immutable observation',
+  };
+  // Before v7 both entry points used this same create payload and receipt.
+  const old = await app.call('kb_create_page', original);
+  assert.equal(Object.hasOwn(old, 'capture_tier'), false);
+  const retry = await post(app.base, '/api/v1/capture', original, auth);
+  assert.equal(retry.status, 200, retry.raw);
+  assert.deepEqual(JSON.parse(retry.raw), old);
+  const fresh = { ...original, operation_id: randomUUID(), title: 'Conference capture' };
+  const result = await post(app.base, '/api/v1/capture', fresh, auth);
+  assert.equal(result.status, 200, result.raw);
+  const page = JSON.parse(result.raw).page_id;
+  await app.call('kb_sync', { page_id: page });
+  await app.stop();
+  const db = new DatabaseSync(f.cache, { readOnly: true });
+  try {
+    const lookup = db.prepare('SELECT memory_tier,epistemic_status FROM sources WHERE page_id=?');
+    assert.deepEqual(
+      { ...lookup.get(page) },
+      { memory_tier: 'episodic', epistemic_status: 'episode' },
+    );
+    assert.equal(lookup.get(old.page_id).memory_tier, 'semantic');
+    assert.equal(f.calls.creates, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test('an opted-in daemon turns a quick capture into a cited procedure without manual indexing or reflection', async (t) => {
+  const f = await finalFixture(t);
+  const app = await f.launch({ http: true, models: false, reflection: true });
+  const answer = await post(
+    app.base,
+    '/api/v1/capture',
+    {
+      operation_id: randomUUID(),
+      title: 'Deployment drill',
+      markdown: 'Before deploying, operators must verify backups.',
+    },
+    { authorization: 'Bearer ' + f.token },
+  );
+  assert.equal(answer.status, 200, answer.raw);
+  const source = JSON.parse(answer.raw).page_id;
+  const db = new DatabaseSync(f.cache, { readOnly: true });
+  try {
+    const lookup = db.prepare(
+      "SELECT s.page_id FROM sources s JOIN knowledge_edges e ON s.page_id=e.from_page_id WHERE e.to_page_id=? AND e.edge_type='derived_from_episode' AND s.memory_tier='procedural'",
+    );
+    const deadline = Date.now() + 10000;
+    while (!lookup.get(source) && Date.now() < deadline) await delay(50);
+    assert.ok(
+      lookup.get(source),
+      'scheduled run must publish a procedure with a link to the capture',
+    );
+    assert.equal(f.calls.creates, 2);
+    const preview = await app.call('memory_consolidate', { dry_run: true });
+    assert.deepEqual(preview.proposals, []);
+  } finally {
+    db.close();
+  }
+});
+
 test('one daemon serves authenticated MCP and capture, HMAC-only Notion events and durable replay across restart', async (t) => {
   const f = await finalFixture(t);
   const app = await f.launch({ http: true, models: false });
@@ -218,7 +287,7 @@ test('embedding MCP indexes only changed chunks after reopen and lexical lookup 
   assert.deepEqual(degraded[0].retrieval.degraded_stages, ['embedding']);
   const db = new DatabaseSync(f.cache, { readOnly: true });
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.ok(
       db

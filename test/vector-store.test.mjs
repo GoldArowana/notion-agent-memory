@@ -9,6 +9,8 @@ import { VectorStore, normalizeVector } from '../dist/search/vector-store.js';
 import { allocatePackedVectors, dotProduct } from '../dist/search/packed-vectors.js';
 import { initialize } from '../dist/storage/schema.js';
 import { ensureSourceScope } from '../dist/storage/source-scope.js';
+import { MemoryStore } from '../dist/storage/memory-store.js';
+import { restoreV6Schema } from './memory-migration-fixture.mjs';
 
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 function open(t, path = ':memory:') {
@@ -176,6 +178,80 @@ test('embedding space transitions fence stale writers including ABA and distingu
   assert.equal(b.save('m', [a], [[1, 0, 0]]), 1);
   assert.throws(() => b.save('m', [a], [[1, 0]]), /changed its native dimensions/);
   assert.deepEqual(ids(b.nearest('m', [1, 0, 0], 5)), ['a']);
+});
+
+test('v6 vectors stay warm across local and remote recall writes, and rollbacks cannot poison the committed matrix', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kb-vector-recall-'));
+  const path = join(dir, 'cache.sqlite');
+  const { db, v } = open(t, path);
+  const id = '00000000-0000-4000-8000-000000000007';
+  page(db, id, 'source');
+  const a = chunk(db, 'a', 'apple', id),
+    b = chunk(db, 'b', 'banana', id);
+  v.activate('m', 2);
+  v.save(
+    'm',
+    [a, b],
+    [
+      [1, 0],
+      [0, 1],
+    ],
+    2,
+  );
+  db.exec('DROP VIEW active_data_sources');
+  restoreV6Schema(db);
+  initialize(db);
+  ensureSourceScope(db);
+  const { db: other } = open(t, path);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const probe = Object.getPrototypeOf(db.prepare('SELECT 1'));
+  const iterate = probe.iterate;
+  let loads = 0;
+  t.mock.method(probe, 'iterate', function (...args) {
+    if (this.sourceSQL.includes('SELECT e.chunk_id,e.content_hash,e.vector_f32')) loads++;
+    return iterate.apply(this, args);
+  });
+  const hits = () => ids(v.nearest('m', [1, 0], 3));
+  assert.deepEqual(hits(), ['a', 'b']);
+  for (const connection of [db, other]) {
+    new MemoryStore(connection).reinforce([
+      { page_id: id, scope: '', count: 1, at: '2026-01-01T00:00:00Z' },
+    ]);
+    connection.exec(
+      "UPDATE data_sources SET role='notes'; UPDATE sources SET scope=scope,status=status; UPDATE chunk_embeddings SET updated_at='2026-01-02'",
+    );
+    assert.deepEqual(hits(), ['a', 'b']);
+  }
+  assert.equal(db.prepare('SELECT access_count FROM sources').get().access_count, 2);
+  assert.equal(loads, 1);
+  db.exec("BEGIN; UPDATE sources SET status='archived'");
+  assert.deepEqual(hits(), []);
+  db.exec('ROLLBACK');
+  assert.deepEqual(hits(), ['a', 'b']);
+  assert.equal(loads, 2);
+  // This committed update reaches the same integer stamp as the rolled-back archive.
+  other.exec("UPDATE chunk_embeddings SET vector_f32=x'000080bf00000000' WHERE chunk_id='a'");
+  assert.deepEqual(hits(), ['b', 'a']);
+  other.exec("UPDATE sources SET status='archived'");
+  assert.deepEqual(hits(), []);
+  other.exec("UPDATE sources SET status='active'");
+  assert.deepEqual(hits(), ['b', 'a']);
+  other.exec("DELETE FROM data_sources WHERE data_source_id='source'");
+  assert.deepEqual(hits(), []);
+  other.exec("INSERT INTO data_sources(data_source_id,role) VALUES('source','general')");
+  assert.deepEqual(hits(), ['b', 'a']);
+  other.exec('UPDATE data_sources SET enabled=0');
+  assert.deepEqual(hits(), []);
+  other.exec('UPDATE data_sources SET enabled=1');
+  assert.deepEqual(hits(), ['b', 'a']);
+  db.exec("INSERT INTO connection_source_ids VALUES('other')");
+  assert.deepEqual(hits(), []);
+  db.exec('BEGIN; DELETE FROM connection_source_ids');
+  assert.deepEqual(hits(), ['b', 'a']);
+  db.exec('ROLLBACK');
+  assert.deepEqual(hits(), []);
+  db.exec('DELETE FROM connection_source_ids');
+  assert.deepEqual(hits(), ['b', 'a']);
 });
 
 test('compiled float64 SIMD and restricted scalar fallback agree for every signed score and odd tail', (t) => {

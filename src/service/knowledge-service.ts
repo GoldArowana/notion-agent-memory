@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import {
   canonicalHash,
   DefinitiveWriteError,
+  PageVersionConflictError,
   normalizeId,
   NOTION_ID_PATTERN,
 } from '../domain/types.js';
@@ -9,6 +10,7 @@ import type {
   AppendBlocksInput,
   ArchiveInput,
   CreateInput,
+  NativeCreateFields,
   PageFields,
   PageSnapshot,
   Preconditions,
@@ -18,6 +20,7 @@ import type {
 import { astFromBlocks, nodeFromNative } from '../notion/ast.js';
 import { renderMarkdown } from '../notion/markdown-codec.js';
 import { isPageUnavailable } from '../notion/api-client.js';
+import { hasPageProperties } from '../notion/memory-properties.js';
 import type { ReconcileStats } from '../notion/block-reconciler.js';
 import type { DataSourceRole, SqliteStore } from '../storage/sqlite-store.js';
 import { SyncEngine, type SyncApi, type SyncInput } from '../sync/sync-engine.js';
@@ -31,11 +34,16 @@ import { ingestMedia, type IngestMediaInput, type NativeMedia } from './media-in
 import { replayResult } from './write-receipt.js';
 
 export interface KnowledgeApi extends SyncApi {
-  createPage(fields: PageFields & { title: string }): Promise<{ id: string }>;
+  createPage(
+    fields: NativeCreateFields & { title: string },
+    beforeSend?: () => void,
+    onPageCreated?: (pageId: string) => void,
+  ): Promise<{ id: string }>;
   updatePage(
     id: string,
     fields: PageFields,
     current?: PageSnapshot,
+    beforeSend?: () => void,
   ): Promise<{ id: string; telemetry: ReconcileStats; noChanges?: true }>;
   appendSection(
     parentId: string,
@@ -171,6 +179,10 @@ export class KnowledgeService {
   readonly syncEngine: SyncEngine;
   private readonly creating = new Map<string, Promise<unknown>>();
   private readonly dataSourceId: string;
+
+  get writeScope() {
+    return { enabled: this.options.enableWrites, dataSourceId: this.dataSourceId };
+  }
 
   constructor(
     private readonly store: SqliteStore,
@@ -367,13 +379,39 @@ export class KnowledgeService {
     });
   }
 
-  async createPage(input: CreateInput) {
+  async createPage(
+    input: CreateInput,
+    options: { origin?: 'memory' | 'capture'; beforeDispatch?: () => void } = {},
+  ) {
     validateContent(input);
     const { dedup_check, ...fields } = input;
     return this.write(
       'create',
       input,
-      () => this.api.createPage(fields),
+      async () => {
+        options.beforeDispatch?.();
+        // Record the parent before deep block appends. Existing adapters may first
+        // report the page ID in their final response.
+        let observed: string | undefined;
+        const observe = (pageId: string) => {
+          const id = normalizeId(pageId);
+          if (observed === id) return;
+          if (observed) throw new Error('Create response identifies two different pages');
+          this.store.observeCreatedPage(input.operation_id, id);
+          observed = id;
+        };
+        const result = await this.api.createPage(
+          options.origin === 'capture'
+            ? { ...fields, memory_tier: 'episodic', epistemic_status: 'episode' }
+            : options.origin === 'memory'
+              ? { ...fields, allowMissingEmptyScope: true }
+              : fields,
+          options.beforeDispatch,
+          observe,
+        );
+        observe(result.id);
+        return result;
+      },
       dedup_check
         ? async () => {
             const matches = await this.findSimilarOrConflicts({
@@ -389,25 +427,20 @@ export class KnowledgeService {
               : null;
           }
         : undefined,
+      options.origin === 'capture' ? 'episodic' : undefined,
     );
   }
 
-  async updatePage(input: UpdateInput) {
+  async updatePage(input: UpdateInput, options: { beforeDispatch?: () => void } = {}) {
     validateContent(input);
-    if (
-      input.title === undefined &&
-      input.kind === undefined &&
-      input.scope === undefined &&
-      input.tags === undefined &&
-      input.markdown === undefined &&
-      !input.blocks?.length
-    ) {
+    if (!hasPageProperties(input) && input.markdown === undefined && !input.blocks?.length) {
       throw new Error('Update requires at least one page property or block');
     }
     const id = normalizeId(input.page_id);
-    return this.write('update', { ...input, page_id: id }, (current) =>
-      this.api.updatePage(id, input, current),
-    );
+    return this.write('update', { ...input, page_id: id }, (current) => {
+      options.beforeDispatch?.();
+      return this.api.updatePage(id, input, current, options.beforeDispatch);
+    });
   }
 
   async appendBlocks(input: AppendBlocksInput) {
@@ -452,13 +485,13 @@ export class KnowledgeService {
       input.expected_last_edited_time &&
       Date.parse(source.last_edited_time) !== Date.parse(input.expected_last_edited_time)
     ) {
-      throw new DefinitiveWriteError('Conflict: last_edited_time changed');
+      throw new PageVersionConflictError('Conflict: last_edited_time changed');
     }
     if (
       input.expected_content_hash &&
       source.content_hash.toLowerCase() !== input.expected_content_hash.toLowerCase()
     ) {
-      throw new DefinitiveWriteError('Conflict: content_hash changed');
+      throw new PageVersionConflictError('Conflict: content_hash changed');
     }
     return page;
   }
@@ -470,6 +503,7 @@ export class KnowledgeService {
       current?: PageSnapshot,
     ) => Promise<{ id: string; telemetry?: ReconcileStats; noChanges?: true }>,
     preCreateCheck?: () => Promise<T | null>,
+    captureTier?: 'episodic',
   ): Promise<WriteResult | T> {
     if (!this.options.enableWrites) throw new Error('Writes are disabled');
     const operationId = normalizeId(input.operation_id);
@@ -543,6 +577,7 @@ export class KnowledgeService {
         operation_id: operationId,
         page_id: id,
         cache_refreshed: true,
+        ...(captureTier ? { capture_tier: captureTier } : {}),
         ...telemetry,
       };
       try {

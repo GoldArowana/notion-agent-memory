@@ -4,7 +4,13 @@ import {
   normalizeId,
   UncertainWriteError,
 } from '../domain/types.js';
-import type { MediaAsset, Modality, PageFields, PageSnapshot } from '../domain/types.js';
+import type {
+  MediaAsset,
+  Modality,
+  NativeCreateFields,
+  PageFields,
+  PageSnapshot,
+} from '../domain/types.js';
 import {
   assetLocationIdentity,
   mapPage,
@@ -16,6 +22,7 @@ import {
 } from './block-mapper.js';
 
 import { readPageTree } from './page-tree.js';
+import { hasPageProperties } from './memory-properties.js';
 import { astFromBlocks, type AstBlock } from './ast.js';
 import { parseMarkdown } from './markdown-codec.js';
 import {
@@ -196,14 +203,18 @@ export class NotionApiClient {
     method = 'GET',
     body?: Json,
     mutation = false,
+    beforeSend?: () => void,
   ): Promise<Json> {
     const payload = body ? JSON.stringify(body) : undefined;
     if (payload && Buffer.byteLength(payload) > 500_000) {
       throw new DefinitiveWriteError('Notion payload exceeds 500 KB');
     }
     for (let attempt = 0; ; attempt++) {
+      let dispatched = false;
       try {
         return await this.limiter.run(async () => {
+          beforeSend?.();
+          dispatched = true;
           const response = await this.send(`https://api.notion.com/v1/${path}`, {
             method,
             headers: {
@@ -229,6 +240,12 @@ export class NotionApiClient {
       } catch (error) {
         if (error instanceof HttpError && error.status === 429 && attempt < 4) continue;
         if (mutation) {
+          if (!dispatched)
+            throw error instanceof DefinitiveWriteError
+              ? error
+              : new DefinitiveWriteError('Write precondition changed before dispatch', {
+                  cause: error,
+                });
           if (
             error instanceof HttpError &&
             error.status >= 400 &&
@@ -528,13 +545,14 @@ export class NotionApiClient {
     };
   }
 
-  private async properties(fields: PageFields, sourceId = this.dataSourceId): Promise<Json> {
-    if (
-      [fields.title, fields.kind, fields.scope, fields.tags].every((field) => field === undefined)
-    )
-      return {};
+  private async properties(
+    fields: NativeCreateFields,
+    sourceId = this.dataSourceId,
+    previous?: Json,
+  ): Promise<Json> {
+    if (!hasPageProperties(fields)) return {};
     try {
-      return toNotionProperties(fields, await this.currentSchema(sourceId));
+      return toNotionProperties(fields, await this.currentSchema(sourceId), previous);
     } catch (error) {
       throw new DefinitiveWriteError(
         error instanceof Error ? error.message : 'Invalid page properties',
@@ -571,26 +589,32 @@ export class NotionApiClient {
     }
   }
 
-  private appendPrepared(parentId: string, trees: InsertTree[], position: InsertPosition) {
+  private appendPrepared(
+    parentId: string,
+    trees: InsertTree[],
+    position: InsertPosition,
+    beforeSend?: () => void,
+  ) {
     return appendPrepared(parentId, trees, position, (parent, body) =>
-      this.request(`blocks/${parent}/children`, 'PATCH', body, true),
+      this.request(`blocks/${parent}/children`, 'PATCH', body, true, beforeSend),
     );
   }
 
-  async patchBlock(id: string, payload: Json): Promise<void> {
-    await this.request(`blocks/${normalizeId(id)}`, 'PATCH', payload, true);
+  async patchBlock(id: string, payload: Json, beforeSend?: () => void): Promise<void> {
+    await this.request(`blocks/${normalizeId(id)}`, 'PATCH', payload, true, beforeSend);
   }
 
-  async archiveBlock(id: string): Promise<void> {
-    await this.request(`blocks/${normalizeId(id)}`, 'DELETE', undefined, true);
+  async archiveBlock(id: string, beforeSend?: () => void): Promise<void> {
+    await this.request(`blocks/${normalizeId(id)}`, 'DELETE', undefined, true, beforeSend);
   }
 
   appendBlocks(
     parentId: string,
     nodes: AstBlock[],
     position: InsertPosition = 'end',
+    beforeSend?: () => void,
   ): Promise<string[]> {
-    return this.appendPrepared(parentId, prepareInsertion(nodes), position);
+    return this.appendPrepared(parentId, prepareInsertion(nodes), position, beforeSend);
   }
 
   async appendMedia(
@@ -629,7 +653,11 @@ export class NotionApiClient {
     return insertionStats(trees);
   }
 
-  async createPage(fields: PageFields): Promise<{ id: string }> {
+  async createPage(
+    fields: NativeCreateFields,
+    beforeSend?: () => void,
+    onPageCreated?: (id: string) => void,
+  ): Promise<{ id: string }> {
     const trees = prepareInsertion(this.content(fields), true);
     const properties = await this.properties(fields);
     const parent = { type: 'data_source_id', data_source_id: this.dataSourceId };
@@ -644,10 +672,12 @@ export class NotionApiClient {
       'POST',
       inline ? single : { parent, properties, children: [] },
       true,
+      beforeSend,
     );
     try {
       const id = idOf(result.id);
-      if (!inline) await this.appendPrepared(id, trees, 'end');
+      onPageCreated?.(id);
+      if (!inline) await this.appendPrepared(id, trees, 'end', beforeSend);
       return { id };
     } catch (error) {
       throw new UncertainWriteError(
@@ -661,6 +691,7 @@ export class NotionApiClient {
     pageId: string,
     fields: PageFields,
     current?: PageSnapshot,
+    beforeSend?: () => void,
   ): Promise<{ id: string; telemetry: ReconcileStats; noChanges?: true }> {
     const id = normalizeId(pageId);
     if (
@@ -678,7 +709,11 @@ export class NotionApiClient {
         ? undefined
         : planReconciliation(id, astFromBlocks(current!.blocks), desired);
     const additions = plan ? [] : prepareInsertion(desired, true);
-    const properties = await this.properties(fields, current?.source.data_source_id);
+    const properties = await this.properties(
+      fields,
+      current?.source.data_source_id,
+      current?.source.raw_properties,
+    );
     // Native metadata writes can be skipped when the caller supplied the fresh guarded snapshot.
     if (current) {
       for (const [name, patch] of Object.entries(properties)) {
@@ -699,11 +734,18 @@ export class NotionApiClient {
     let changedProperties = false;
     try {
       if (Object.keys(properties).length) {
-        await this.request(`pages/${id}`, 'PATCH', { properties }, true);
+        await this.request(`pages/${id}`, 'PATCH', { properties }, true, beforeSend);
         changedProperties = true;
       }
-      if (additions.length) await this.appendPrepared(id, additions, 'end');
-      const telemetry = plan ? await applyReconciliation(plan, this) : insertionStats(additions);
+      if (additions.length) await this.appendPrepared(id, additions, 'end', beforeSend);
+      const telemetry = plan
+        ? await applyReconciliation(plan, {
+            patchBlock: (block, patch) => this.patchBlock(block, patch, beforeSend),
+            archiveBlock: (block) => this.archiveBlock(block, beforeSend),
+            appendBlocks: (parent, nodes, position) =>
+              this.appendBlocks(parent, nodes, position, beforeSend),
+          })
+        : insertionStats(additions);
       const changedBlocks =
         telemetry.blocksUpdated + telemetry.blocksInserted + telemetry.blocksDeleted;
       if (!changedProperties && changedBlocks === 0) return { id, telemetry, noChanges: true };

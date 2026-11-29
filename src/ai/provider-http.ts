@@ -9,6 +9,7 @@ export interface AiProviderConfig {
   aiBaseUrl?: string;
   aiApiKey?: string;
   vlmModel?: string;
+  memoryModel?: string;
   asrBaseUrl?: string;
   asrApiKey?: string;
   asrModel?: string;
@@ -20,6 +21,7 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderCo
     ['aiBaseUrl', 'KB_AI_BASE_URL'],
     ['aiApiKey', 'KB_AI_API_KEY'],
     ['vlmModel', 'KB_VLM_MODEL'],
+    ['memoryModel', 'KB_MEMORY_MODEL'],
     ['asrBaseUrl', 'KB_ASR_BASE_URL'],
     ['asrApiKey', 'KB_ASR_API_KEY'],
     ['asrModel', 'KB_ASR_MODEL'],

@@ -4,6 +4,7 @@ import { loadAssetConfig } from './assets/config.js';
 import { loadAiConfig } from './ai/provider.js';
 import { loadEmbeddingConfig } from './ai/embeddings.js';
 import { loadHttpConfig } from './transports/http-config.js';
+import { loadMemoryRankingConfig } from './search/memory-ranking.js';
 import { normalizeId } from './domain/types.js';
 
 const roles = ['sources', 'notes', 'entities', 'general'] as const;
@@ -51,6 +52,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const dataSourceId = readId('NOTION_DATA_SOURCE_ID', env.NOTION_DATA_SOURCE_ID);
   const enableWrites = flag(env, 'KB_ENABLE_WRITES');
   const autoEnrichNotion = flag(env, 'KB_AUTO_ENRICH_NOTION');
+  const consolidationIntervalSeconds =
+    integerSetting(
+      'KB_MEMORY_CONSOLIDATION_INTERVAL_SECONDS',
+      env.KB_MEMORY_CONSOLIDATION_INTERVAL_SECONDS,
+      0,
+      2147483,
+    ) ?? 0;
+  if (consolidationIntervalSeconds && !enableWrites)
+    throw new Error('Scheduled memory consolidation requires KB_ENABLE_WRITES=true');
   const configuredPath = env.KB_CACHE_PATH?.trim();
   const cachePath = configuredPath
     ? resolve(configuredPath)
@@ -80,6 +90,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     ...loadAssetConfig(env, cachePath),
     ai: loadAiConfig(env),
     embeddings: loadEmbeddingConfig(env),
+    memoryRanking: loadMemoryRankingConfig(env),
+    consolidationIntervalSeconds,
     enableWrites,
     autoEnrichNotion,
     intervalSeconds,

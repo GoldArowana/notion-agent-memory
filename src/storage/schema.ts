@@ -6,7 +6,10 @@ import { graphSchema, backfillKnowledgeEdges } from './knowledge-graph.js';
 import { transaction } from './transaction.js';
 import { migratePerception } from './perception-schema.js';
 import { migrateRetrieval } from './retrieval.js';
-import { vectorSchema } from '../search/vector-store.js';
+import { vectorSchema, migrateVectorCacheVersion } from '../search/vector-store.js';
+import { migrateMemory } from './memory-store.js';
+import { memoryOperationSchema } from './memory-operations.js';
+import { consolidationSchema } from './memory-consolidation-store.js';
 import { migrateAssets } from './asset-schema.js';
 import { SYNC_JOBS_SCHEMA_V3, migrateMirrorJobs, migrateEmbeddingJobs } from './sync-jobs.js';
 
@@ -131,6 +134,12 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [
     db.exec(vectorSchema);
     migrateRetrieval(db);
     migrateEmbeddingJobs(db);
+  },
+  (db) => {
+    migrateMemory(db);
+    db.exec(memoryOperationSchema);
+    db.exec(consolidationSchema);
+    migrateVectorCacheVersion(db);
   },
 ];
 

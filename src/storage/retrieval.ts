@@ -1,6 +1,8 @@
 import type { DatabaseSync, SQLInputValue, StatementSync, SQLOutputValue } from 'node:sqlite';
 import { formatTimeRange } from '../ai/segments.js';
 import { isCurrentChunk } from './content-chunks.js';
+import { memoryWhere, type MemoryFilter } from './memory-store.js';
+import { transaction } from './transaction.js';
 import { normalizeId, type Kind, type Modality, type SearchInput } from '../domain/types.js';
 import {
   literalIdentifier,
@@ -69,7 +71,10 @@ function dateBound(value: string, upper: boolean) {
   return new Date(ms).toISOString();
 }
 
-function filters(input: SearchInput) {
+/** Internal query restriction. Existing kb_search requests use the original projections. */
+export type RetrievalInput = SearchInput & { memory?: MemoryFilter; memoryNow?: () => string };
+
+function filters(input: RetrievalInput) {
   const conditions: string[] = [],
     params: SQLInputValue[] = [];
   for (const [column, value] of [
@@ -108,7 +113,11 @@ function filters(input: SearchInput) {
       params.push(to);
     }
   }
-  return { sql: conditions.map((condition) => ' AND ' + condition).join(''), params };
+  const memory = input.memory && memoryWhere(input.memory, input.memoryNow?.());
+  return {
+    sql: conditions.map((condition) => ' AND ' + condition).join('') + (memory?.sql ?? ''),
+    params: memory ? [...params, ...memory.params] : params,
+  };
 }
 
 // Text passages use the actual siblings of the citing block. A timed or paged
@@ -193,7 +202,11 @@ export class RetrievalStore {
     }
     return stmt;
   }
-  lexical(input: SearchInput, limit: number): SearchHit[] {
+  /** Keep citation text, permission checks and memory metadata in one SQLite read snapshot. */
+  withSnapshot<T>(read: () => T): T {
+    return transaction(this.db, read, 'read');
+  }
+  lexical(input: RetrievalInput, limit: number): SearchHit[] {
     const filter = filters(input);
     const expression = matchExpression(input.query);
     if (!expression) return [];
@@ -219,11 +232,11 @@ export class RetrievalStore {
   }
   hydrate(
     chunkIds: readonly string[],
-    input: SearchInput,
+    input: RetrievalInput,
     withText: true,
   ): (SearchHit & { rerank_text: string })[];
-  hydrate(chunkIds: readonly string[], input: SearchInput): SearchHit[];
-  hydrate(chunkIds: readonly string[], input: SearchInput, withText = false) {
+  hydrate(chunkIds: readonly string[], input: RetrievalInput): SearchHit[];
+  hydrate(chunkIds: readonly string[], input: RetrievalInput, withText = false) {
     if (!chunkIds.length) return [];
     const filter = filters(input);
     const rows = this.stmt(
@@ -239,13 +252,62 @@ export class RetrievalStore {
     );
   }
   /** The vector matrix already enforces visibility; an allowlist is needed only for extra search filters. */
-  allowedChunkIds(input: SearchInput): ReadonlySet<string> | undefined {
+  hasEligibleChunk(input: RetrievalInput): boolean {
+    const filter = filters(input);
+    return (
+      !filter.sql ||
+      !!this.stmt(
+        `SELECT 1 FROM content_chunks u ${active} WHERE ${isCurrentChunk}${filter.sql} LIMIT 1`,
+      ).get(...filter.params)
+    );
+  }
+  allowedChunkIds(input: RetrievalInput): ReadonlySet<string> | undefined {
     const filter = filters(input);
     if (!filter.sql) return undefined;
     const rows = this.stmt(
       `SELECT u.chunk_id FROM content_chunks u ${active} WHERE ${isCurrentChunk}${filter.sql}`,
     ).iterate(...filter.params);
     return new Set(Array.from(rows, (r) => String(r.chunk_id)));
+  }
+  /** Reopen a representative citation when a query reaches a page through a belief lineage. */
+  representativeHits(pageIds: readonly string[], input: RetrievalInput): SearchHit[] {
+    if (!pageIds.length) return [];
+    const filter = filters(input);
+    const rows = this.stmt(
+      `SELECT (SELECT u.chunk_id FROM content_chunks u
+      ${metadata} WHERE u.page_id=ids.value AND ${isCurrentChunk}${filter.sql}
+      ORDER BY u.block_id IS NULL,u.asset_id IS NULL,b.position,u.chunk_index,u.chunk_id LIMIT 1) AS id
+      FROM json_each(?) ids`,
+    ).all(...filter.params, JSON.stringify(pageIds));
+    return this.hydrate(
+      rows.flatMap((row) => (row.id ? [String(row.id)] : [])),
+      input,
+    );
+  }
+  /** Walk supersession in both directions but never traverse a hidden or future page. */
+  memoryLineage(seeds: readonly string[], filter: MemoryFilter) {
+    if (!seeds.length) return [];
+    const where = memoryWhere({ ...filter, include_history: true });
+    const rows = this.stmt(
+      `WITH RECURSIVE
+      visible(id,scope) AS (SELECT s.page_id,s.scope FROM sources s JOIN active_data_sources d USING(data_source_id)
+        WHERE s.status='active'${where.sql}),
+      chain(id) AS (
+        SELECT id FROM visible WHERE id IN (SELECT value FROM json_each(?))
+        UNION SELECT member.id FROM chain JOIN visible origin ON origin.id=chain.id JOIN knowledge_edges e
+          ON e.edge_type='supersedes' AND (e.from_page_id=chain.id OR e.to_page_id=chain.id)
+          JOIN visible member ON member.id=CASE WHEN e.from_page_id=chain.id THEN e.to_page_id ELSE e.from_page_id END
+            AND member.scope=origin.scope
+        LIMIT 513)
+      SELECT DISTINCT e.from_page_id,e.to_page_id FROM knowledge_edges e
+        JOIN chain a ON a.id=e.from_page_id JOIN visible origin ON origin.id=a.id JOIN visible b ON b.id=e.to_page_id AND b.scope=origin.scope
+        WHERE e.edge_type='supersedes' ORDER BY e.from_page_id,e.to_page_id LIMIT 257`,
+    ).all(...where.params, JSON.stringify(seeds));
+    return rows.map((row) => ({
+      from_page_id: String(row.from_page_id),
+      to_page_id: String(row.to_page_id),
+      edge_type: 'supersedes' as const,
+    }));
   }
   /** Bounded samples across chunk types give page comparison access to media as well as native text. */
   pageSamples(

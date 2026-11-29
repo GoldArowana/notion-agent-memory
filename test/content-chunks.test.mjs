@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { HybridSearch } from '../dist/search/hybrid-search.js';
+import { MemoryRanking } from '../dist/search/memory-ranking.js';
 import { workspace, rich } from './sync-notion-fixture.mjs';
 
 async function mirrored(t, modality) {
@@ -45,6 +47,34 @@ async function mirrored(t, modality) {
   };
   return { w, page, heading, block, store, service, publish };
 }
+
+test('a hot vector matrix follows extraction deletion, revision and restored media bindings across connections', async (t) => {
+  const { w, page, store, publish } = await mirrored(t, 'pdf');
+  publish([{ page_number: 1, text: 'Verifiable visual citation' }]);
+  const v = store.vectors;
+  v.activate('fixture', 2);
+  const rows = v.pending(page.id, 'fixture', 2).filter((row) => row.chunk_id.startsWith('asset:'));
+  assert.equal(rows.length, 1);
+  v.save('fixture', rows, [[1, 0]], 2);
+  const hits = () => v.nearest('fixture', [1, 0], 10).map((hit) => hit.chunk_id);
+  const visible = [rows[0].chunk_id];
+  assert.deepEqual(hits(), visible);
+  const db = new DatabaseSync(w.file);
+  try {
+    db.exec('UPDATE blob_ai_extractions SET revision=revision+1');
+    assert.deepEqual(hits(), []);
+    db.exec('UPDATE media_assets SET ai_revision=ai_revision+1 WHERE ai_revision IS NOT NULL');
+    assert.deepEqual(hits(), visible);
+    db.exec(
+      'CREATE TEMP TABLE saved AS SELECT * FROM blob_ai_extractions; DELETE FROM blob_ai_extractions',
+    );
+    assert.deepEqual(hits(), []);
+    db.exec('INSERT INTO blob_ai_extractions SELECT * FROM saved');
+    assert.deepEqual(hits(), visible);
+  } finally {
+    db.close();
+  }
+});
 
 test('PDF page hits keep native text excerpts, stable rowids and page edit guards', async (t) => {
   const { w, page, heading, block, store, service, publish } = await mirrored(t, 'pdf');
@@ -167,4 +197,36 @@ test('one cached timeline serves native audio and video under their respective c
       ['video_segment', nativeVideo.id, '00:15–00:45'],
     ],
   );
+});
+
+test('episodic recall groups two timed hits on a page while retaining each playable citation', async (t) => {
+  const { page, block, store, publish } = await mirrored(t, 'video');
+  store.memory.patch(page.id, { memory_tier: 'episodic' });
+  publish([
+    { start_ms: 15000, end_ms: 55000, text: 'Buildmarker first checkpoint.', speaker: 'Ada' },
+    { start_ms: 180000, end_ms: 225000, text: 'Buildmarker second checkpoint.', speaker: 'Ada' },
+  ]);
+  const rank = new MemoryRanking(
+    store,
+    new HybridSearch(store, { embeddingModel: null, rerankModel: null }),
+    { now: () => Date.parse('2026-11-01T00:00:00Z') },
+  );
+  const { hits } = await rank.recall({
+    query: 'Buildmarker',
+    tiers: ['episodic'],
+    modality: 'video',
+    reinforce: false,
+  });
+  assert.equal(hits.length, 1);
+  const [h] = hits;
+  const cites = [h, ...h.additional_citations].sort((a, b) => a.start_ms - b.start_ms);
+  assert.deepEqual(
+    cites.map((c) => [c.block_id, c.time_range, c.speaker, c.asset_id]),
+    [
+      [block.id, '00:15–00:55', 'Ada', h.asset_id],
+      [block.id, '03:00–03:45', 'Ada', h.asset_id],
+    ],
+  );
+  assert.ok(h.asset_id);
+  assert.ok(cites.every((c) => c.url.endsWith('#' + block.id.replaceAll('-', ''))));
 });

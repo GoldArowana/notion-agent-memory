@@ -65,6 +65,9 @@ function fixture(items) {
         .filter((h) => visible(h, input))
         .map((h) => (withText ? { ...h, rerank_text: h.excerpt + ' body' } : h));
     },
+    hasEligibleChunk(input) {
+      return [...rows.values()].some((h) => visible(h, input));
+    },
     allowedChunkIds(input) {
       return new Set([...rows].filter(([, h]) => visible(h, input)).map(([id]) => id));
     },

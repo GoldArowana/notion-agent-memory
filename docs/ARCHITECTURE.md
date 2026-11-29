@@ -23,7 +23,7 @@ flowchart TD
     subgraph retrieval["4 · Retrieval and governance"]
         I["FTS5 BM25 and incremental vector index"]
         J["Rank fusion, one-hop graph, optional freshness and reranking"]
-        K["Citations, surrounding context and draft comparisons"]
+        K["Citations, memory activation, validity windows and session briefs"]
         I --> J --> K
     end
     A --> D
@@ -68,21 +68,29 @@ For a reproducible scan benchmark, run `npm run build` followed by `npm run benc
 | `kb_append_blocks`              | Append a fragment to a page, block or heading section.                                    |
 | `kb_ingest_media`               | Import an allowed local file or remote URL, optionally attaching native media.            |
 | `kb_archive_page`               | Move a version-checked page to the Notion trash.                                          |
+| `memory_bootstrap`              | Assemble a token-budgeted session brief with core memories first.                         |
+| `memory_recall`                 | Rank current or historical memories and optionally reinforce returned pages.              |
+| `memory_remember`               | Create, merge or supersede an observation with a replayable operation UUID.               |
+| `memory_supersede`              | Replace an outdated belief and preserve its validity interval and evidence.               |
+| `memory_consolidate`            | Preview or commit semantic or procedural memories derived from episodes.                  |
 
-The last five tools require `KB_ENABLE_WRITES=true`. Indexing and media analysis can run with remote writes disabled. Conflict detection compares nearby wording, polarity and quantities. Its output includes evidence for review; the server leaves merge and supersession decisions to the caller.
+The default catalog exposes 14 tools. Enabling writes adds `kb_create_page`, `kb_update_page`, `kb_append_blocks`, `kb_ingest_media`, `kb_archive_page`, `memory_remember` and `memory_supersede`, for 21 tools total. A consolidation preview is available in both modes. Committing it requires writes. Indexing, local access counters and media extraction can run with remote writes disabled. The governance tool surfaces evidence for review. [Memory workflow](MEMORY.md)
 
 ## HTTP surface
 
-| Route                   | Caller and authentication                                       | Result                                                                                                |
-| ----------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `/mcp`                  | Streamable HTTP MCP client with a bearer token                  | MCP initialization, discovery, and tool calls through the SDK.                                        |
-| `POST /api/v1/capture`  | Clipper, mobile shortcut or script with a bearer token and JSON | Write receipt for the supplied operation UUID. Requires writes enabled.                               |
-| `POST /webhooks/notion` | Verified Notion subscription with `X-Notion-Signature`          | Deduplicates and enqueues events. Initial subscription verification uses the private token-file flow. |
-| `GET /healthz`          | HTTP probe                                                      | Minimal process health. Use the authenticated `kb_status` tool for index details.                     |
+| Route                           | Caller and authentication                                       | Result                                                                                                |
+| ------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `/mcp`                          | Streamable HTTP MCP client with a bearer token                  | MCP initialization, discovery, and tool calls through the SDK.                                        |
+| `POST /api/v1/capture`          | Clipper, mobile shortcut or script with a bearer token and JSON | Write receipt for the supplied operation UUID. Requires writes enabled.                               |
+| `POST /api/v1/memory/bootstrap` | Agent with bearer token and JSON                                | Budgeted session context.                                                                             |
+| `POST /api/v1/memory/recall`    | Agent with bearer token and JSON                                | Ranked memory evidence, optionally as of an earlier instant.                                          |
+| `POST /api/v1/memory/remember`  | Agent with bearer token and JSON                                | Remember receipt. Requires writes enabled.                                                            |
+| `POST /webhooks/notion`         | Verified Notion subscription with `X-Notion-Signature`          | Deduplicates and enqueues events. Initial subscription verification uses the private token-file flow. |
+| `GET /healthz`                  | HTTP probe                                                      | Minimal process health. Use the authenticated `kb_status` tool for index details.                     |
 
 Run `KB_TRANSPORT=http` for a shared server, or leave the default `stdio` for a client-managed process. One bearer token grants its holder access to the tools exposed by that daemon across its active registry. Keep it in the calling client's secret store. The Notion guide covers deployment and subscription verification. [Deployment and capture](NOTION.md) · [Streamable HTTP protocol](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
-## SQLite schema 6
+## SQLite schema 7
 
 | Tables                                                                                                 | What they preserve                                                                                               |
 | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
@@ -93,7 +101,11 @@ Run `KB_TRANSPORT=http` for a shared server, or leave the default `stdio` for a 
 | `blob_ai_extractions`, `blob_ai_leases`, `blob_ai_dispatches`, `companion_leases`, `companion_appends` | Reusable media extraction revisions, provider coordination and companion-write reconciliation.                   |
 | `content_chunks`, `search_chunks`, `chunks_fts`                                                        | Searchable passages with exact source locations, tokenized projections, and the FTS5 virtual table.              |
 | `chunk_embeddings`                                                                                     | Little-endian normalized Float32 vectors, keyed by chunk ID and checked against content hash and active profile. |
+| `memory_operations`                                                                                    | Reconciliation decisions and resumable memory writes.                                                            |
+| `memory_reflections`, `memory_reflection_evidence`, `memory_reflection_scans`                          | Reflection receipts, cited episode evidence, and checkpoints for scheduled scans.                                |
 
-SQLite manages the FTS shadow tables. Caches upgraded with duplicate legacy media bindings may also contain `media_v3_extra_bindings` for migration audit. A foreign key cascades chunk deletion to its vector, and a content hash change invalidates the prior vector. Start V2 with a dedicated database; back up an existing V2 cache with the SQLite backup API or after shutting down its clients and worker before an upgrade.
+Schema 7 adds tier, epistemic status, importance, confidence, event time, validity start and end, successor ID, access count and last recall time to `sources`. `knowledge_edges` can represent `supersedes`, `contradicts`, `derived_from_episode` and `reinforces` alongside native relations and mentions. A `supersedes` edge points from the replacement to its predecessor. A `derived_from_episode` edge points from a distilled memory to its source episode. A recall increments local counters on the matching pages.
+
+SQLite manages the FTS shadow tables. Caches upgraded with duplicate legacy media bindings may also contain `media_v3_extra_bindings` for migration audit. A foreign key cascades chunk deletion to its vector, and a content hash change invalidates the prior vector. Start V2 with a dedicated database. Back up an existing V2 cache with the SQLite backup API or after shutting down its clients and worker before an upgrade.
 
 For a three-database workspace, use Sources for captured material, Notes for authored knowledge and Entities for reusable concepts. Connect them with native relations and index them through one registry. The deployment guide covers property types and IDs, and the provider guide includes cloud and RTX 4090 settings. [Notion setup](NOTION.md) · [Provider presets](PERCEPTION.md) · [Asset vaults](ASSETS.md)

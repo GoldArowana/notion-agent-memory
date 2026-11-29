@@ -1,6 +1,6 @@
 import type { RetrievalProvider } from '../ai/embeddings.js';
 import type { SearchInput } from '../domain/types.js';
-import type { SearchHit } from '../storage/retrieval.js';
+import type { RetrievalInput, SearchHit } from '../storage/retrieval.js';
 import { literalIdentifier } from '../storage/segmenter.js';
 import type { SqliteStore } from '../storage/sqlite-store.js';
 
@@ -29,7 +29,7 @@ interface Evidence {
   degraded_stages: readonly DegradedStage[];
 }
 
-function citation(hit: SearchHit) {
+export function citation(hit: SearchHit) {
   return {
     page_id: hit.page_id,
     block_id: hit.block_id,
@@ -111,7 +111,7 @@ export class HybridSearch {
   ) {}
 
   private rank(
-    input: SearchInput,
+    input: RetrievalInput,
     mode: Mode,
     lexical: SearchHit[],
     dense: DenseCandidate[],
@@ -174,7 +174,7 @@ export class HybridSearch {
     return hits.sort(compare);
   }
 
-  async search(input: SearchInput): Promise<RankedSearchHit[]> {
+  async search(input: RetrievalInput): Promise<RankedSearchHit[]> {
     const query = input.query.trim();
     if (!query) return [];
     const { vectors, retrieval } = this.store;
@@ -193,8 +193,7 @@ export class HybridSearch {
     let mode: Mode = requested === 'semantic' ? 'semantic' : 'lexical';
     const current = () => !!model && vectors.isActive(model, dims, provider.embeddingProfile);
     if (requested !== 'lexical' && model && current() && vectors.hasCurrent(model, dims)) {
-      const allowed = retrieval.allowedChunkIds(input);
-      if (allowed?.size === 0) return [];
+      if (!retrieval.hasEligibleChunk(input)) return [];
       let vector: number[] | undefined;
       try {
         [vector] = await provider.embed([query]);

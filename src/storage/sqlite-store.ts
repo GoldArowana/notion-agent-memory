@@ -10,6 +10,7 @@ import {
   type Source,
 } from '../domain/types.js';
 import { propertiesHash } from '../notion/block-mapper.js';
+import { clearedMemoryProperties, readMemoryProperties } from '../notion/memory-properties.js';
 import { headingPaths } from '../notion/block-index.js';
 import { ensureSourceScope } from './source-scope.js';
 import { initialize } from './schema.js';
@@ -22,6 +23,9 @@ import { ContentChunks } from './content-chunks.js';
 import { PerceptionStore } from './perception-store.js';
 import { RetrievalStore } from './retrieval.js';
 import { VectorStore } from '../search/vector-store.js';
+import { MemoryStore } from './memory-store.js';
+import { MemoryOperations } from './memory-operations.js';
+import { ConsolidationStore } from './memory-consolidation-store.js';
 
 export type DataSourceRole = 'sources' | 'notes' | 'entities' | 'general';
 export interface DataSourceRecord {
@@ -38,7 +42,6 @@ type SourceRow = Omit<Source, 'tags' | 'raw_properties'> & {
   tags_json: string;
   raw_properties_json: string;
   properties_hash: string;
-  sync_revision: number;
 };
 type BlockRow = Omit<Block, 'rich_metadata'> & { rich_metadata_json: string };
 type Action = 'create' | 'update' | 'archive';
@@ -58,7 +61,7 @@ function upsertSql(table: string, columns: string[]): string {
 }
 
 // SQL identifiers are declared here; only values from Notion are bound at runtime.
-const saveSource = upsertSql('sources', [
+const sourceColumns = [
   'page_id',
   'data_source_id',
   'title',
@@ -72,7 +75,9 @@ const saveSource = upsertSql('sources', [
   'synced_at',
   'raw_properties_json',
   'properties_hash',
-]);
+];
+const saveSource = upsertSql('sources', sourceColumns);
+const nativeSourceFields = sourceColumns.map((column) => 's.' + column).join(',');
 const saveBlock = upsertSql('blocks', [
   'block_id',
   'page_id',
@@ -92,6 +97,9 @@ export class SqliteStore {
   readonly perception: PerceptionStore;
   readonly retrieval: RetrievalStore;
   readonly vectors: VectorStore;
+  readonly memory: MemoryStore;
+  readonly memoryOperations: MemoryOperations;
+  readonly consolidation: ConsolidationStore;
   private readonly chunks: ContentChunks;
   private readonly statements = new Map<string, StatementSync>();
 
@@ -105,6 +113,9 @@ export class SqliteStore {
       initialize(this.db);
       ensureSourceScope(this.db);
       this.graph = new KnowledgeGraph(this.db);
+      this.memory = new MemoryStore(this.db);
+      this.memoryOperations = new MemoryOperations(this.db);
+      this.consolidation = new ConsolidationStore(this.db);
       const mirrorExternalMedia = options.mirrorExternalMedia ?? true;
       this.jobs = new SyncJobs(this.db, Date.now, { mirrorExternalMedia });
       this.chunks = new ContentChunks(this.db);
@@ -289,7 +300,11 @@ export class SqliteStore {
     const pageId = normalizeId(source.page_id);
     const sourceId = normalizeId(source.data_source_id);
     const paths = headingPaths(page.blocks);
-    const restored = this.pageFingerprint(pageId)?.status === 'archived';
+    const previous = this.stmt(
+      'SELECT s.status,s.raw_properties_json FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE s.page_id=?',
+    ).get(pageId);
+    const restored = previous?.status === 'archived';
+    const propertiesJson = JSON.stringify(source.raw_properties);
     // Standalone imports can initialize an empty cache from their first page.
     if (this.getState('data_source_id') === null) {
       this.setState('data_source_id', sourceId);
@@ -311,8 +326,22 @@ export class SqliteStore {
       source.last_edited_time,
       source.content_hash,
       source.synced_at,
-      JSON.stringify(source.raw_properties),
+      propertiesJson,
       page.listing_properties_hash ?? propertiesHash(source.raw_properties),
+    );
+    this.memory.syncSource(
+      pageId,
+      source.kind,
+      source.last_edited_time,
+      source.synced_at,
+      source,
+      source.created_time,
+      previous && previous.raw_properties_json !== propertiesJson
+        ? clearedMemoryProperties(
+            JSON.parse(String(previous.raw_properties_json)),
+            source.raw_properties,
+          )
+        : [],
     );
     this.stmt('UPDATE sources SET sync_revision=sync_revision+1 WHERE page_id=?').run(pageId);
     this.chunks.text(pageId, null, '[]', source.title, {
@@ -428,20 +457,18 @@ export class SqliteStore {
 
   private readPage(pageId: string): PageSnapshot | null {
     const row = this.stmt(
-      'SELECT s.* FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE page_id=? AND d.enabled=1',
+      'SELECT ' +
+        nativeSourceFields +
+        ' FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE page_id=? AND d.enabled=1',
     ).get(pageId) as unknown as SourceRow | undefined;
     if (!row) return null;
-    const {
-      tags_json,
-      raw_properties_json,
-      properties_hash: _fingerprint,
-      sync_revision: _revision,
-      ...data
-    } = row;
+    const { tags_json, raw_properties_json, properties_hash: _fingerprint, ...data } = row;
+    const properties = JSON.parse(raw_properties_json) as Source['raw_properties'];
     const source = {
       ...data,
+      ...readMemoryProperties(properties),
       tags: JSON.parse(tags_json) as string[],
-      raw_properties: JSON.parse(raw_properties_json) as Source['raw_properties'],
+      raw_properties: properties,
     };
     const blockRows = this.stmt(
       'SELECT * FROM blocks WHERE page_id=? ORDER BY position,block_id',
@@ -587,10 +614,20 @@ export class SqliteStore {
     });
   }
 
+  // Keep the confirmed identity available if a later child append or cache refresh is interrupted.
+  observeCreatedPage(operationId: string, pageId: string): void {
+    const page = normalizeId(pageId);
+    const changed = this.stmt(
+      `UPDATE write_operations SET target_page_id=? WHERE operation_id=?
+      AND action='create' AND state='pending' AND (target_page_id IS NULL OR target_page_id=?)`,
+    ).run(page, normalizeId(operationId), page).changes;
+    if (changed !== 1) throw new Error('Cannot record the confirmed target of this pending create');
+  }
+
   // Release only when the owner knows it has never sent a remote mutation.
   releaseUnsentOperation(id: string, hash: string): void {
     const result = this.stmt(
-      "DELETE FROM write_operations WHERE operation_id=? AND request_hash=? AND state='pending'",
+      "DELETE FROM write_operations WHERE operation_id=? AND request_hash=? AND state='pending' AND (action<>'create' OR target_page_id IS NULL)",
     ).run(normalizeId(id), hash);
     if (result.changes !== 1) throw new Error('Only the original pending request can be released.');
   }
@@ -604,17 +641,32 @@ export class SqliteStore {
   ): void {
     const json = JSON.stringify(result);
     if (json === undefined) throw new Error('A write result must be serializable.');
-    const changed = this.stmt(
-      `UPDATE write_operations SET state=?, result_json=?, repair_source_id=?,
+    const settle = () => {
+      const changed = this.stmt(
+        `UPDATE write_operations SET state=?, result_json=?, repair_source_id=?,
       target_page_id=coalesce(?,target_page_id), updated_at=? WHERE operation_id=? AND state='pending'`,
-    ).run(
-      state,
-      json,
-      repairSourceId ? normalizeId(repairSourceId) : null,
-      targetPageId ? normalizeId(targetPageId) : null,
-      new Date().toISOString(),
-      normalizeId(id),
-    ).changes;
-    if (changed !== 1) throw new Error('Only a pending operation can be settled.');
+      ).run(
+        state,
+        json,
+        repairSourceId ? normalizeId(repairSourceId) : null,
+        targetPageId ? normalizeId(targetPageId) : null,
+        new Date().toISOString(),
+        normalizeId(id),
+      ).changes;
+      if (changed !== 1) throw new Error('Only a pending operation can be settled.');
+    };
+    if (
+      state === 'completed' &&
+      targetPageId &&
+      result &&
+      typeof result === 'object' &&
+      'capture_tier' in result &&
+      result.capture_tier === 'episodic'
+    ) {
+      transaction(this.db, () => {
+        settle();
+        this.memory.captureDefaults(normalizeId(targetPageId));
+      });
+    } else settle();
   }
 }

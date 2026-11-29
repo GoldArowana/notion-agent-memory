@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { KINDS, MODALITIES, NOTION_ID_PATTERN, TEXT_BLOCK_TYPES } from '../domain/types.js';
 import type { KnowledgeService } from '../service/knowledge-service.js';
+import { registerMemoryTools, type MemoryTools } from './memory-tools.js';
 
 const id = z.string().regex(NOTION_ID_PATTERN);
 const assetId = z.string().min(1);
@@ -57,7 +58,11 @@ function response(value: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }
 
-export function createMcpServer(service: KnowledgeService, enableWrites: boolean): McpServer {
+export function createMcpServer(
+  service: KnowledgeService,
+  enableWrites: boolean,
+  memory?: MemoryTools,
+): McpServer {
   const server = new McpServer({ name: 'notion-memory-mcp', version: '2.0.0' });
   server.registerTool(
     'kb_status',
@@ -285,5 +290,6 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
       async (input) => response(await service.archivePage(input)),
     );
   }
+  if (memory) registerMemoryTools(server, memory, enableWrites);
   return server;
 }

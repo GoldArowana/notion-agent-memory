@@ -1,6 +1,6 @@
 # Notion Agent Memory
 
-Search and edit ordinary Notion pages through MCP. A result can point to a paragraph, a diagram, a PDF page, or a time range in a recording. Run the server locally over stdio or share one authenticated HTTP daemon across clients.
+Give an agent a session-start brief, recall a decision with its evidence, or replace a belief while keeping its history. The pages stay readable in Notion. A result can point to a paragraph, diagram, PDF page, or time range in a recording. Run the server locally over stdio or share one authenticated HTTP daemon across clients.
 
 ## Run the server
 
@@ -47,6 +47,12 @@ Use `kb_get_neighbors` with a page ID and depth 1 or 2 to follow Notion relation
 Search works immediately after sync using SQLite FTS5, multilingual word segmentation, and BM25. For semantic recall, configure an embedding endpoint, call `kb_index_embeddings`, then check `kb_status.embeddings` for indexed and eligible chunk counts. Hybrid search combines exact terms with semantic neighbors, boosts linked pages, and can rerank the leading 30 passages. Each result exposes its ranking signals and any degraded provider stages. [Retrieval and tool reference](docs/ARCHITECTURE.md) · [Cloud and local GPU settings](docs/PERCEPTION.md)
 
 To keep media after a Notion download URL expires, call `kb_mirror_assets` after syncing or enable a background worker. `kb_get_asset` returns the stored file's identity and a usable access URL. The default vault is local. S3, R2 and MinIO can store the same content-addressed objects. See the [media storage and ingest guide](docs/ASSETS.md).
+
+## Give an agent memory
+
+After `kb_sync`, call `memory_bootstrap` with `{"scope":"project-a","max_tokens":1000}` to prepare a brief for a new session. Call `memory_recall` with `{"query":"database decision","scope":"project-a"}` for a ranked answer with citations. Existing pages gain memory defaults when the cache upgrades.
+
+Use `memory_remember` to save an observation and `memory_supersede` when a belief changes. To inspect lessons drawn from past episodes, call `memory_consolidate` in preview mode. [Memory inputs, history, scoring and examples](docs/MEMORY.md)
 
 ## Search inside media
 
@@ -98,13 +104,13 @@ src/
   domain/types.ts            Page, block, asset, and operation contracts
   assets/                    Streaming ingest, local and S3 vaults, mirroring
   ai/                        Visual, speech, embedding and reranking clients
-  search/                    Incremental vector index, exact cosine and hybrid ranking
+  search/                    Incremental vector index, hybrid retrieval and memory ranking
   storage/                   Versioned SQLite schema, FTS5, word segmentation
   notion/                    Rich block AST, Markdown codec, reconciliation and Notion API
   service/knowledge-service.ts   Sync, retrieval, and idempotent mutations
   sync/                      Incremental sync, webhooks, and background jobs
   mcp/server.ts              Tool registration and input validation
-  transports/                HTTP MCP, capture, and admission checks
+  transports/                HTTP MCP, capture, memory endpoints and admission checks
   index.ts                   Stdio, HTTP daemon, and standalone worker entry point
 test/                        Storage, API, service, and MCP protocol tests
 ```

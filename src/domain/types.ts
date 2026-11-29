@@ -14,7 +14,30 @@ export const TEXT_BLOCK_TYPES = [
 export type Kind = (typeof KINDS)[number];
 export type Modality = (typeof MODALITIES)[number];
 
-export interface Source {
+export const MEMORY_TIERS = ['core', 'episodic', 'semantic', 'procedural'] as const;
+export const EPISTEMIC_STATUSES = [
+  'fact',
+  'preference',
+  'hypothesis',
+  'episode',
+  'superseded',
+  'archived',
+] as const;
+export type MemoryTier = (typeof MEMORY_TIERS)[number];
+export type EpistemicStatus = (typeof EPISTEMIC_STATUSES)[number];
+
+export interface MemoryFields {
+  memory_tier?: MemoryTier;
+  epistemic_status?: EpistemicStatus;
+  importance?: number;
+  confidence?: number;
+  occurred_at?: string;
+  valid_from?: string;
+  valid_until?: string | null;
+  superseded_by_page_id?: string | null;
+}
+
+export interface Source extends MemoryFields {
   page_id: string;
   data_source_id: string;
   title: string;
@@ -23,6 +46,7 @@ export interface Source {
   tags: string[];
   source_url: string;
   status: 'active' | 'archived';
+  created_time?: string;
   last_edited_time: string;
   content_hash: string;
   synced_at: string;
@@ -79,13 +103,17 @@ export type ContentBlock =
   | { type: 'code'; text: string; language?: string; caption?: string }
   | { type: Modality; url: string; caption?: string };
 
-export interface PageFields {
+export interface PageFields extends MemoryFields {
   title?: string;
   kind?: Kind;
   scope?: string;
   tags?: string[];
   blocks?: ContentBlock[];
   markdown?: string;
+}
+/** A memory create must override a Notion template's scope, including the default empty scope. */
+export interface NativeCreateFields extends PageFields {
+  allowMissingEmptyScope?: true;
 }
 export interface CreateInput extends PageFields {
   dedup_check?: boolean;
@@ -144,6 +172,9 @@ export function canonicalHash(value: unknown): string {
 
 /** No remote change was applied. */
 export class DefinitiveWriteError extends Error {}
+
+/** A guarded page changed before dispatch; the rejected mutation made no remote change. */
+export class PageVersionConflictError extends DefinitiveWriteError {}
 
 /** The caller submitted a different request under an existing idempotency key. */
 export class OperationConflictError extends DefinitiveWriteError {}

@@ -10,9 +10,9 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { fixtureEnv } from './subprocess-env.mjs';
+import { wav } from './perception-runtime-fixture.mjs';
 
 export const rich = (s) => [{ type: 'text', text: { content: s }, plain_text: s }];
-const columns = { Name: 'title', Scope: 'rich_text', Tags: 'multi_select' };
 const meta = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
   'io.modelcontextprotocol/clientInfo': { name: 'final-runtime', version: '1' },
@@ -46,12 +46,21 @@ async function listen(server) {
   return server.address().port;
 }
 
-export async function finalFixture(t) {
+export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
+  const columns = { Name: 'title', Scope: 'rich_text', Tags: 'multi_select', ...properties };
   const dir = await mkdtemp(join(tmpdir(), 'kb-final-runtime-'));
   const sources = [randomUUID(), randomUUID()];
   const pages = new Map(),
     blocks = new Map();
-  const calls = { creates: 0, embeddings: [], reranks: [], vision: 0 };
+  const calls = {
+    creates: 0,
+    embeddings: [],
+    reranks: [],
+    vision: 0,
+    asr: 0,
+    writes: [],
+    chats: [],
+  };
   const faults = { embeddings: false, rerank: false, pageReads: false };
   const errors = [];
   let tick = 0;
@@ -80,9 +89,15 @@ export async function finalFixture(t) {
       object: 'block',
       last_edited_time: time(),
       has_children: false,
-      parent: { type: 'page_id', page_id: parent.id },
+      parent: pages.has(parent.id)
+        ? { type: 'page_id', page_id: parent.id }
+        : { type: 'block_id', block_id: parent.id },
     };
     blocks.set(b.id, b);
+    const nested = b[b.type].children ?? [];
+    delete b[b.type].children;
+    for (const child of nested) append(b, child);
+    if (blocks.has(parent.id)) parent.has_children = true;
     return b;
   }
   const vector = (s) =>
@@ -100,8 +115,26 @@ export async function finalFixture(t) {
         res.writeHead(200, { 'content-type': 'image/png' }).end(png);
         return;
       }
+      if (path === '/media/meeting') {
+        res.writeHead(200, { 'content-type': 'audio/wav' }).end(wav);
+        return;
+      }
       const parts = [];
       for await (const bytes of req) parts.push(bytes);
+      if (path === '/v1/audio/transcriptions') {
+        assert.equal(req.headers.authorization, 'Bearer fixture-asr');
+        const form = await new Response(Buffer.concat(parts), {
+          headers: { 'content-type': req.headers['content-type'] },
+        }).formData();
+        assert.equal(form.get('model'), 'fixture-whisper');
+        assert.ok(wav.equals(Buffer.from(await form.get('file').arrayBuffer())));
+        const text = 'We decided to publish a rollback checklist before releases.';
+        calls.asr++;
+        return reply(200, {
+          text,
+          segments: [{ start: 134, end: 167, speaker: 'Release lead', text }],
+        });
+      }
       const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : {};
       if (path === '/v1/embeddings') {
         assert.equal(req.headers.authorization, 'Bearer fixture-embed');
@@ -127,6 +160,18 @@ export async function finalFixture(t) {
       }
       if (path === '/v1/chat/completions') {
         assert.equal(req.headers.authorization, 'Bearer fixture-vlm');
+        if (body.model === 'cognitive-fixture') {
+          assert.ok(memoryChat, 'unexpected cognitive model request');
+          calls.chats.push(body);
+          return reply(200, {
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { role: 'assistant', content: JSON.stringify(await memoryChat(body)) },
+              },
+            ],
+          });
+        }
         calls.vision++;
         return reply(200, {
           choices: [
@@ -146,6 +191,8 @@ export async function finalFixture(t) {
       }
       assert.equal(req.headers.authorization, 'Bearer fixture-notion');
       const [kind, id, action] = path.slice('/notion/v1/'.length).split('/');
+      if (['PATCH', 'DELETE'].includes(req.method) || (req.method === 'POST' && kind === 'pages'))
+        calls.writes.push({ method: req.method, kind, id, action, body });
       if (kind === 'data_sources' && sources.includes(id)) {
         if (action === 'query')
           return reply(
@@ -171,17 +218,46 @@ export async function finalFixture(t) {
         for (const b of body.children ?? []) append(p, b);
         return reply(200, p);
       }
-      if (kind === 'pages' && pages.has(id))
+      if (kind === 'pages' && pages.has(id)) {
+        const p = pages.get(id);
+        if (req.method === 'PATCH') {
+          for (const [name, value] of Object.entries(body.properties ?? {})) {
+            assert.ok(columns[name], 'unknown property ' + name);
+            p.properties[name] = { id: name, type: columns[name], ...value };
+          }
+          if (body.in_trash !== undefined) p.in_trash = body.in_trash;
+          p.last_edited_time = time();
+          return reply(200, p);
+        }
         return faults.pageReads
           ? reply(503, { error: 'Fixture page temporarily unavailable' })
-          : reply(200, pages.get(id));
-      if (kind === 'blocks' && action === 'children') {
-        const p = pages.get(id);
-        if (req.method === 'PATCH' && p)
-          return reply(200, list(body.children.map((b) => append(p, b))));
-        return reply(200, list([...blocks.values()].filter((b) => b.parent.page_id === id)));
+          : reply(200, p);
       }
-      if (kind === 'blocks' && blocks.has(id)) return reply(200, blocks.get(id));
+      if (kind === 'blocks' && action === 'children') {
+        const p = pages.get(id) ?? blocks.get(id);
+        if (req.method === 'PATCH' && p) {
+          p.last_edited_time = time();
+          return reply(200, list(body.children.map((b) => append(p, b))));
+        }
+        return reply(
+          200,
+          list([...blocks.values()].filter((b) => b.parent[b.parent.type] === id && !b.in_trash)),
+        );
+      }
+      if (kind === 'blocks' && blocks.has(id)) {
+        const b = blocks.get(id);
+        if (req.method === 'DELETE' || body.archived || body.in_trash) b.in_trash = true;
+        if (req.method === 'PATCH' && body[b.type]) Object.assign(b[b.type], body[b.type]);
+        if (req.method !== 'GET') {
+          let ancestor = b;
+          while (ancestor) {
+            ancestor.last_edited_time = time();
+            const parentId = ancestor.parent[ancestor.parent.type];
+            ancestor = blocks.get(parentId) ?? pages.get(parentId);
+          }
+        }
+        return reply(200, b);
+      }
       throw Error('Unexpected fixture route ' + req.method + ' ' + path);
     } catch (err) {
       errors.push(err);
@@ -208,6 +284,9 @@ export async function finalFixture(t) {
     models = true,
     extras = false,
     vision = false,
+    speech = false,
+    memory = false,
+    reflection = false,
   } = {}) {
     const env = {
       ...fixtureEnv(),
@@ -215,6 +294,7 @@ export async function finalFixture(t) {
       NOTION_DATA_SOURCE_ID: sources[0],
       KB_CACHE_PATH: cache,
       KB_ENABLE_WRITES: String(writes),
+      ...(reflection ? { KB_MEMORY_CONSOLIDATION_INTERVAL_SECONDS: '1' } : {}),
       PERCEPTION_TEST_ENDPOINT: origin,
       KB_TRANSPORT: http ? 'http' : 'stdio',
       ...(extras ? { KB_EXTRA_DATA_SOURCE_IDS: sources[1] } : {}),
@@ -229,11 +309,19 @@ export async function finalFixture(t) {
             KB_RERANK_MODEL: 'test-ranker',
           }
         : {}),
-      ...(vision
+      ...(vision || memory
         ? {
             KB_AI_API_KEY: 'fixture-vlm',
             KB_AI_BASE_URL: origin + '/v1',
             KB_VLM_MODEL: 'test-vision',
+          }
+        : {}),
+      ...(memory ? { KB_MEMORY_MODEL: 'cognitive-fixture' } : {}),
+      ...(speech
+        ? {
+            KB_ASR_BASE_URL: origin + '/v1',
+            KB_ASR_API_KEY: 'fixture-asr',
+            KB_ASR_MODEL: 'fixture-whisper',
           }
         : {}),
     };
@@ -323,6 +411,7 @@ export async function finalFixture(t) {
   }
   return {
     launch,
+    origin,
     page,
     append,
     pages,

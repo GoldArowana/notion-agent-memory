@@ -15,7 +15,7 @@ const png = Buffer.from(
   'base64',
 );
 // Unsigned 8-bit mono PCM at 8 kHz, with five minutes of silence for the simulated ASR.
-const wav = Buffer.alloc(44 + 300 * 8000, 128);
+export const wav = Buffer.alloc(44 + 300 * 8000, 128);
 wav.write('RIFF', 0);
 wav.writeUInt32LE(wav.length - 8, 4);
 wav.write('WAVEfmt ', 8);

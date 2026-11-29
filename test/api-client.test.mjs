@@ -66,6 +66,117 @@ const fixture = (handler, options = {}) => {
   return { client, calls, delays };
 };
 
+test('a cognitive-only guarded update maps changed properties and skips repeated remote writes', async () => {
+  const defs = {
+    ...schema.properties,
+    Tier: { type: 'select' },
+    'Epistemic Status': { type: 'select' },
+    'Valid Until': { type: 'date' },
+    'Superseded By': { type: 'relation' },
+  };
+  const remote = structuredClone(page);
+  remote.properties.Tier = { type: 'select', select: { id: 'tier', name: 'Semantic' } };
+  remote.properties['Valid Until'] = { type: 'date', date: null };
+  const { client, calls } = fixture(({ path, method, body }) => {
+    if (path === 'data_sources/' + dataSource) return { ...schema, properties: defs };
+    if (path === 'blocks/' + pageId + '/children') return list([]);
+    assert.equal(path, 'pages/' + pageId);
+    if (method === 'PATCH') {
+      for (const [key, v] of Object.entries(body.properties)) {
+        remote.properties[key] = { type: defs[key].type, ...v };
+      }
+    }
+    return remote;
+  });
+  const target = uuid(9);
+  const desired = {
+    memory_tier: 'semantic',
+    epistemic_status: 'superseded',
+    valid_until: edited,
+    superseded_by_page_id: target,
+  };
+  const before = await client.getPage(pageId);
+  assert.equal(before.source.memory_tier, 'semantic');
+  await client.updatePage(pageId, desired, before);
+  assert.deepEqual(calls.find((c) => c.method === 'PATCH').body.properties, {
+    'Epistemic Status': { select: { name: 'superseded' } },
+    'Valid Until': { date: { start: edited } },
+    'Superseded By': { relation: [{ id: target }] },
+  });
+  const current = await client.getPage(pageId);
+  assert.equal(current.source.superseded_by_page_id, target);
+  assert.equal(current.source.epistemic_status, 'superseded');
+  assert.equal((await client.updatePage(pageId, desired, current)).noChanges, true);
+  assert.equal(calls.filter((c) => c.method === 'PATCH').length, 1);
+});
+
+test('a memory write repeats its authorization guard after a rate limit and before nested appends', async () => {
+  let authorized = true;
+  const check = () => {
+    if (!authorized) throw new DefinitiveWriteError('Source changed');
+  };
+  const throttled = fixture(({ path }) => {
+    if (path === 'data_sources/' + dataSource) return schema;
+    assert.equal(path, 'pages');
+    authorized = false;
+    return new Response(null, { status: 429, headers: { 'Retry-After': '1' } });
+  });
+  await assert.rejects(
+    throttled.client.createPage({ title: 'Recall' }, check),
+    DefinitiveWriteError,
+  );
+  assert.equal(throttled.calls.filter((c) => c.method === 'POST').length, 1);
+  authorized = true;
+  const accepted = fixture(({ path }) => {
+    if (path === 'data_sources/' + dataSource) return schema;
+    assert.equal(path, 'pages');
+    authorized = false;
+    return { id: pageId };
+  });
+  const blocks = Array.from({ length: 101 }, () => ({ type: 'paragraph', text: 'Evidence' }));
+  const observed = [];
+  await assert.rejects(
+    accepted.client.createPage({ title: 'Reflection', blocks }, check, (id) => observed.push(id)),
+    UncertainWriteError,
+  );
+  assert.deepEqual(observed, [pageId]);
+  assert.deepEqual(
+    accepted.calls.map((c) => c.method),
+    ['GET', 'POST'],
+  );
+  assert.deepEqual(accepted.calls[1].body.children, []);
+});
+
+test('guarded merges fence the first and every subsequent reconciled mutation', async () => {
+  const data = fixture(({ path, method }) => {
+    if (path === 'data_sources/' + dataSource) return schema;
+    if (path === 'pages/' + pageId) return page;
+    if (method === 'GET' && path === 'blocks/' + pageId + '/children')
+      return list([
+        block(90, 'paragraph', { rich_text: rich('first') }),
+        block(91, 'paragraph', { rich_text: rich('second') }),
+      ]);
+    assert.equal(method, 'PATCH');
+    return { id: uuid(90) };
+  });
+  const current = await data.client.getPage(pageId);
+  const input = { markdown: 'first edited\n\nsecond edited' };
+  class Revoked extends DefinitiveWriteError {}
+  const revoked = () => {
+    throw new Revoked('Scope changed');
+  };
+  await assert.rejects(data.client.updatePage(pageId, input, current, revoked), Revoked);
+  assert.equal(data.calls.filter((c) => c.method === 'PATCH').length, 0);
+  let sent = 0;
+  await assert.rejects(
+    data.client.updatePage(pageId, input, current, () => {
+      if (sent++) revoked();
+    }),
+    UncertainWriteError,
+  );
+  assert.equal(data.calls.filter((c) => c.method === 'PATCH').length, 1);
+});
+
 test('recurses ordered nested blocks, paginates siblings, and collects hosted and external media', async () => {
   const expiry = '2026-01-02T09:00:00Z';
   const children = (id) => `blocks/${id}/children`;

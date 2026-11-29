@@ -4,8 +4,10 @@ import { once } from 'node:events';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { loadConfig } from './config.js';
 import { OpenAICompatibleEmbeddings } from './ai/embeddings.js';
+import { OpenAICompatibleMemoryModel } from './ai/memory-model.js';
 import { EmbeddingIndex } from './search/embedding-index.js';
 import { HybridSearch } from './search/hybrid-search.js';
+import { MemoryRanking } from './search/memory-ranking.js';
 import { startHttpDaemon } from './transports/http-server.js';
 import { AnalysisService } from './ai/analysis-service.js';
 import { enrichNotionCompanion } from './ai/notion-enrichment.js';
@@ -15,8 +17,11 @@ import { LocalFsVault, S3CompatibleVault } from './assets/vault.js';
 import { createMcpServer } from './mcp/server.js';
 import { NotionApiClient } from './notion/api-client.js';
 import { KnowledgeService } from './service/knowledge-service.js';
+import { MemoryLifecycle } from './service/memory-lifecycle.js';
+import { Consolidation } from './service/consolidation.js';
 import { SqliteStore } from './storage/sqlite-store.js';
 import { SyncScheduler, runSyncJob } from './sync/scheduler.js';
+import { scheduleReflection } from './sync/reflection-timer.js';
 import { createWebhookHandler, verificationTokenFile } from './sync/webhook-receiver.js';
 
 function report(error: unknown) {
@@ -28,15 +33,20 @@ async function main() {
   const standalone = args.length === 1 && args[0] === '--sync-worker';
   if (args.length && !standalone) throw new Error('Usage: notion-memory-mcp [--sync-worker]');
   const config = loadConfig();
-  if (standalone && config.transport === 'stdio' && !config.webhookPort && !config.intervalSeconds)
+  if (
+    standalone &&
+    config.transport === 'stdio' &&
+    !config.webhookPort &&
+    !config.intervalSeconds &&
+    !config.consolidationIntervalSeconds
+  )
     throw new Error(
-      '--sync-worker requires KB_WEBHOOK_PORT or KB_BACKGROUND_SYNC_INTERVAL_SECONDS',
+      '--sync-worker requires KB_WEBHOOK_PORT, KB_BACKGROUND_SYNC_INTERVAL_SECONDS or KB_MEMORY_CONSOLIDATION_INTERVAL_SECONDS',
     );
 
   const store = new SqliteStore(config.cachePath, {
     mirrorExternalMedia: config.mirrorExternalMedia,
   });
-  process.once('exit', () => store.close());
   const api = new NotionApiClient(config);
   const vault = config.s3 ? new S3CompatibleVault(config.s3) : new LocalFsVault(config.assetDir);
   const assets = new AssetMirrorService({
@@ -78,6 +88,24 @@ async function main() {
     hybrid,
   });
   embeddings.prepare();
+  const model = new OpenAICompatibleMemoryModel(config.ai);
+  const ranking = new MemoryRanking(store, hybrid, config.memoryRanking);
+  const lifecycle = new MemoryLifecycle(store, service, model);
+  const reflection = new Consolidation(store, lifecycle, model, config.enableWrites);
+  const memory = {
+    bootstrap: ranking.bootstrap.bind(ranking),
+    recall: ranking.recall.bind(ranking),
+    remember: lifecycle.remember.bind(lifecycle),
+    supersede: lifecycle.supersede.bind(lifecycle),
+    consolidateMemories: reflection.consolidateMemories.bind(reflection),
+  };
+  process.once('exit', () => {
+    try {
+      ranking.flush();
+    } finally {
+      store.close();
+    }
+  });
   const scheduler = new SyncScheduler({
     jobs: store.jobs,
     recoverWriteRepairs: () => store.jobs.recoverWriteRepairs(),
@@ -98,6 +126,7 @@ async function main() {
   let http: Server | undefined;
   let daemon: Awaited<ReturnType<typeof startHttpDaemon>> | undefined;
   let stdio: StdioServerHandle | undefined;
+  let stopReflection: (() => Promise<void>) | undefined;
   let closing: Promise<void> | undefined;
   function close() {
     return (closing ??= (async () => {
@@ -106,7 +135,17 @@ async function main() {
             http!.close((err) => (err ? reject(err) : resolve())),
           )
         : undefined;
-      await Promise.all([listenerClosed, daemon?.close(), scheduler.stop(), stdio?.close()]);
+      try {
+        await Promise.all([
+          listenerClosed,
+          daemon?.close(),
+          scheduler.stop(),
+          stdio?.close(),
+          stopReflection?.(),
+        ]);
+      } finally {
+        ranking.flush();
+      }
     })());
   }
   const shutdown = () => {
@@ -132,8 +171,12 @@ async function main() {
         : undefined;
     if (config.transport === 'http') {
       daemon = await startHttpDaemon(config, {
-        mcpFactory: () => createMcpServer(service, config.enableWrites),
-        ...(config.enableWrites ? { capture: (input) => service.createPage(input) } : {}),
+        mcpFactory: () => createMcpServer(service, config.enableWrites, memory),
+        memory,
+        enableMemoryWrites: config.enableWrites,
+        ...(config.enableWrites
+          ? { capture: (input) => service.createPage(input, { origin: 'capture' }) }
+          : {}),
         ...(webhook ? { webhook } : {}),
       });
     } else if (config.webhookPort && webhook) {
@@ -143,9 +186,14 @@ async function main() {
     }
     if (daemon || http || config.intervalSeconds > 0) scheduler.start();
     if (!daemon && !standalone) {
-      stdio = serveStdio(() => createMcpServer(service, config.enableWrites));
+      stdio = serveStdio(() => createMcpServer(service, config.enableWrites, memory));
       process.stdin.once('end', shutdown);
     }
+    stopReflection = scheduleReflection(
+      config.consolidationIntervalSeconds,
+      () => reflection.runScheduled(),
+      report,
+    );
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
   } catch (error) {

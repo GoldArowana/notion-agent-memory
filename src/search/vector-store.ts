@@ -18,6 +18,66 @@ export const vectorSchema = `
     WHEN OLD.content_hash<>NEW.content_hash BEGIN DELETE FROM chunk_embeddings WHERE chunk_id=OLD.chunk_id; END;
 `;
 
+/** Keep the durable matrix stamp in the same transaction as the rows that can change it. */
+export function migrateVectorCacheVersion(db: DatabaseSync): void {
+  db.exec("INSERT INTO sync_state(key,value) VALUES('vector_cache_version','0')");
+  const bump =
+    "UPDATE sync_state SET value=CAST(value AS INTEGER)+1 WHERE key='vector_cache_version'";
+  const embedded = 'FROM content_chunks u JOIN chunk_embeddings e ON e.chunk_id=u.chunk_id';
+  const pageHasVectors = `EXISTS(SELECT 1 ${embedded} WHERE u.page_id=NEW.page_id)`;
+  const registryHasVectors = (row: 'NEW' | 'OLD') =>
+    `EXISTS(SELECT 1 ${embedded} JOIN sources s ON s.page_id=u.page_id WHERE s.data_source_id=${row}.data_source_id)`;
+  const extractionHasVectors = (row: 'NEW' | 'OLD') =>
+    `EXISTS(SELECT 1 ${embedded} JOIN media_assets m ON m.asset_id=u.asset_id WHERE m.blob_sha256=${row}.blob_sha256)`;
+  const watch = (name: string, event: string, when = '') => {
+    db.exec(`CREATE TRIGGER vector_cache_${name} AFTER ${event} ${when ? 'WHEN ' + when : ''}
+      BEGIN ${bump}; END`);
+  };
+  watch('embedding_insert', 'INSERT ON chunk_embeddings');
+  watch('embedding_delete', 'DELETE ON chunk_embeddings');
+  const columns = 'chunk_id,content_hash,model,profile,dimensions,vector_f32';
+  const changed = (fields: string) =>
+    fields
+      .split(',')
+      .map((f) => `OLD.${f} IS NOT NEW.${f}`)
+      .join(' OR ');
+  watch('embedding_update', `UPDATE OF ${columns} ON chunk_embeddings`, changed(columns));
+
+  // FK cascades already invalidate embeddings when a chunk, page, block or media binding is removed.
+  // Relevance filters (tiers, scope, tags, etc.) are computed afresh by the caller on each query.
+  watch(
+    'chunk_update',
+    'UPDATE OF page_id,asset_id,content_text ON content_chunks',
+    `(${changed('page_id,asset_id')} OR (OLD.content_text IS NOT NEW.content_text AND
+      (${hasEmbeddingText('OLD.content_text')}) IS NOT (${hasEmbeddingText('NEW.content_text')})))
+      AND EXISTS(SELECT 1 FROM chunk_embeddings WHERE chunk_id=NEW.chunk_id)`,
+  );
+  watch(
+    'page_update',
+    'UPDATE OF data_source_id,status ON sources',
+    `(${changed('data_source_id,status')}) AND ${pageHasVectors}`,
+  );
+  watch('registry_insert', 'INSERT ON data_sources', registryHasVectors('NEW'));
+  watch('registry_delete', 'DELETE ON data_sources', registryHasVectors('OLD'));
+  watch(
+    'registry_update',
+    'UPDATE OF data_source_id,enabled ON data_sources',
+    `(${changed('data_source_id,enabled')}) AND (${registryHasVectors('NEW')} OR ${registryHasVectors('OLD')})`,
+  );
+  watch(
+    'asset_update',
+    'UPDATE OF blob_sha256,ai_revision ON media_assets',
+    `(${changed('blob_sha256,ai_revision')}) AND EXISTS(SELECT 1 ${embedded} WHERE u.asset_id=NEW.asset_id)`,
+  );
+  watch('extraction_insert', 'INSERT ON blob_ai_extractions', extractionHasVectors('NEW'));
+  watch('extraction_delete', 'DELETE ON blob_ai_extractions', extractionHasVectors('OLD'));
+  watch(
+    'extraction_update',
+    'UPDATE OF blob_sha256,revision ON blob_ai_extractions',
+    `(${changed('blob_sha256,revision')}) AND (${extractionHasVectors('NEW')} OR ${extractionHasVectors('OLD')})`,
+  );
+}
+
 export interface EmbeddingChunk {
   chunk_id: string;
   page_id: string;
@@ -34,8 +94,8 @@ interface VectorHit {
   similarity: number;
 }
 interface Matrix extends ReturnType<typeof allocatePackedVectors> {
-  version: number;
-  writes: number;
+  version: string;
+  sourceScope: string;
   dimensions: number;
   ids: string[];
   hashes: string[];
@@ -320,88 +380,87 @@ export class VectorStore {
   ): VectorHit[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || eligible?.size === 0) return [];
     const q = normalizeVector(query);
-    return transaction(
-      this.db,
-      () => {
-        if (!this.isActive(model, this.config?.dimensions)) return [];
-        if (this.config!.dimensions !== undefined && q.length !== this.config!.dimensions)
-          throw new Error('Query embedding dimension mismatch');
-        const version = this.stmt(
-          'SELECT data_version, total_changes() AS writes FROM pragma_data_version',
-        ).get()!;
-        let matrix = this.matrix;
-        // data_version observes other connections, total_changes covers all writes on this one,
-        // including TEMP source scope changes. All rows and the stamp share a read snapshot.
-        const reuse =
-          matrix &&
-          matrix.dimensions === q.length &&
-          matrix.version === version.data_version &&
-          matrix.writes === version.writes;
-        const best: VectorHit[] = [];
-        const admit = (id: string, hash: string, score: number) => {
-          score = Math.min(1, Math.max(-1, score));
-          const last = best[best.length - 1];
-          if (
-            best.length === limit &&
-            (score < last!.similarity || (score === last!.similarity && id >= last!.chunk_id))
-          )
-            return;
-          let pos = best.length;
-          while (
-            pos &&
-            (score > best[pos - 1]!.similarity ||
-              (score === best[pos - 1]!.similarity && id < best[pos - 1]!.chunk_id))
-          )
-            pos--;
-          best.splice(pos, 0, { chunk_id: id, chunk_content_hash: hash, similarity: score });
-          if (best.length > limit) best.pop();
-        };
-        if (!reuse) {
-          this.matrix = undefined;
-          const params: SQLInputValue[] = [];
-          const sql = ` ${visibleFrom} JOIN chunk_embeddings e ON ${this.space(model, q.length, params)} WHERE ${visible}`;
-          const size = Number(this.stmt('SELECT count(*) AS n' + sql).get(...params)!.n);
-          matrix =
-            size * q.length * 4 <= cacheBytes
-              ? {
-                  ...allocatePackedVectors(size, q.length, cacheBytes),
-                  dimensions: q.length,
-                  ids: [],
-                  hashes: [],
-                  version: Number(version.data_version),
-                  writes: Number(version.writes),
-                }
-              : undefined;
-          for (const row of this.stmt(
-            'SELECT e.chunk_id,e.content_hash,e.vector_f32' + sql,
-          ).iterate(...params)) {
-            const id = String(row.chunk_id),
-              hash = String(row.content_hash),
-              v = decode(row.vector_f32 as Uint8Array);
-            if (matrix) {
-              matrix.values.set(v, matrix.ids.length * matrix.stride);
-              matrix.ids.push(id);
-              matrix.hashes.push(hash);
-            } else if (!eligible || eligible.has(id)) admit(id, hash, dotProduct(v, 0, q));
-          }
-          this.matrix = matrix;
+    const callerTransaction = this.db.isTransaction;
+    const scan = () => {
+      if (!this.isActive(model, this.config?.dimensions)) return [];
+      if (this.config!.dimensions !== undefined && q.length !== this.config!.dimensions)
+        throw new Error('Query embedding dimension mismatch');
+      const version = this.stmt(
+        `SELECT value, (SELECT json_group_array(data_source_id ORDER BY data_source_id)
+           FROM temp.connection_source_ids) AS source_scope FROM sync_state WHERE key='vector_cache_version'`,
+      ).get()!;
+      let matrix = this.matrix;
+      // The persistent generation and the connection's exact allowlist share the data snapshot.
+      const reuse =
+        matrix &&
+        matrix.dimensions === q.length &&
+        matrix.version === version.value &&
+        matrix.sourceScope === version.source_scope;
+      const best: VectorHit[] = [];
+      const admit = (id: string, hash: string, score: number) => {
+        score = Math.min(1, Math.max(-1, score));
+        const last = best[best.length - 1];
+        if (
+          best.length === limit &&
+          (score < last!.similarity || (score === last!.similarity && id >= last!.chunk_id))
+        )
+          return;
+        let pos = best.length;
+        while (
+          pos &&
+          (score > best[pos - 1]!.similarity ||
+            (score === best[pos - 1]!.similarity && id < best[pos - 1]!.chunk_id))
+        )
+          pos--;
+        best.splice(pos, 0, { chunk_id: id, chunk_content_hash: hash, similarity: score });
+        if (best.length > limit) best.pop();
+      };
+      if (!reuse) {
+        if (!callerTransaction) this.matrix = undefined;
+        const params: SQLInputValue[] = [];
+        const sql = ` ${visibleFrom} JOIN chunk_embeddings e ON ${this.space(model, q.length, params)} WHERE ${visible}`;
+        const size = Number(this.stmt('SELECT count(*) AS n' + sql).get(...params)!.n);
+        matrix =
+          size * q.length * 4 <= cacheBytes
+            ? {
+                ...allocatePackedVectors(size, q.length, cacheBytes),
+                dimensions: q.length,
+                ids: [],
+                hashes: [],
+                version: String(version.value),
+                sourceScope: String(version.source_scope),
+              }
+            : undefined;
+        for (const row of this.stmt('SELECT e.chunk_id,e.content_hash,e.vector_f32' + sql).iterate(
+          ...params,
+        )) {
+          const id = String(row.chunk_id),
+            hash = String(row.content_hash),
+            v = decode(row.vector_f32 as Uint8Array);
+          if (matrix) {
+            matrix.values.set(v, matrix.ids.length * matrix.stride);
+            matrix.ids.push(id);
+            matrix.hashes.push(hash);
+          } else if (!eligible || eligible.has(id)) admit(id, hash, dotProduct(v, 0, q));
         }
-        if (matrix) {
-          const scores =
-            !eligible || eligible.size > matrix.ids.length / 2 ? matrix.scores?.(q) : undefined;
-          for (let i = 0; i < matrix.ids.length; i++) {
-            const id = matrix.ids[i]!;
-            if (!eligible || eligible.has(id))
-              admit(
-                id,
-                matrix.hashes[i]!,
-                scores?.[i] ?? dotProduct(matrix.values, i * matrix.stride, q),
-              );
-          }
+        // A caller's savepoint can roll back and later reuse the same integer generation.
+        if (!callerTransaction) this.matrix = matrix;
+      }
+      if (matrix) {
+        const scores =
+          !eligible || eligible.size > matrix.ids.length / 2 ? matrix.scores?.(q) : undefined;
+        for (let i = 0; i < matrix.ids.length; i++) {
+          const id = matrix.ids[i]!;
+          if (!eligible || eligible.has(id))
+            admit(
+              id,
+              matrix.hashes[i]!,
+              scores?.[i] ?? dotProduct(matrix.values, i * matrix.stride, q),
+            );
         }
-        return best;
-      },
-      'read',
-    );
+      }
+      return best;
+    };
+    return callerTransaction ? scan() : transaction(this.db, scan, 'read');
   }
 }

@@ -1,8 +1,10 @@
 import { migrateAnalysisJobs } from '../dist/storage/sync-jobs.js';
 import { restoreV5Retrieval } from './retrieval-migration-fixture.mjs';
+import { restoreV6Schema } from './memory-migration-fixture.mjs';
 
 // Keep the preexisting queue/receipts while returning synthetic fixtures to the Step 5 schema.
 export function restoreV5Schema(db) {
+  restoreV6Schema(db);
   db.exec(`DROP INDEX pending_write_repairs; ALTER TABLE write_operations DROP COLUMN repair_source_id;
     DROP TRIGGER embedding_chunk_insert; DROP TRIGGER embedding_chunk_update;
     DROP TRIGGER embedding_chunk_move_or_empty; DROP TRIGGER embedding_chunk_delete;
