@@ -33,15 +33,55 @@ export function isReadingSource(source: NotionObject) {
   );
 }
 
-export function readingEdition(
+export async function readingEdition(
+  request: BootstrapRequest,
   page: NotionObject,
   blocks: NotionObject[],
   canonical: NotionObject,
   source: SalvagedMemory,
 ) {
-  const digest = createHash('sha256').update(source.markdown).digest('hex');
-  if (digest !== text(page.properties?.正文校验?.rich_text)) return 'distinct';
-  if (matchesGeneratedCopy(page, blocks, canonical, source)) return 'duplicate';
+  const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+  const saved = text(page.properties?.正文校验?.rich_text);
+  let evidence = source;
+  // The v0 writer hashed Notion's exact Markdown v1 serialization for schema 1.
+  // It is evidence for this comparison only. The imported note keeps its native AST.
+  if (
+    digest(source.markdown) !== saved &&
+    source.format === 'native' &&
+    canonical.properties?.SchemaVersion?.number === 1
+  ) {
+    const id = normalizeId(canonical.id);
+    try {
+      const md = await request('GET', 'pages/' + id + '/markdown?markdown_version=v1');
+      if (
+        typeof md.markdown !== 'string' ||
+        Buffer.byteLength(md.markdown) > 1048576 ||
+        md.truncated !== false ||
+        !Array.isArray(md.unknown_block_ids) ||
+        md.unknown_block_ids.length ||
+        (md.warnings !== undefined && (!Array.isArray(md.warnings) || md.warnings.length)) ||
+        (md.id !== undefined && normalizeId(md.id) !== id)
+      )
+        return 'unverified';
+      const after = await request('GET', 'pages/' + id);
+      if (
+        after.object !== 'page' ||
+        normalizeId(after.id) !== id ||
+        after.in_trash ||
+        after.archived ||
+        after.parent?.type !== 'data_source_id' ||
+        normalizeId(after.parent.data_source_id) !== normalizeId(canonical.parent.data_source_id) ||
+        after.last_edited_time !== canonical.last_edited_time ||
+        canonicalHash(after.properties) !== canonicalHash(canonical.properties)
+      )
+        return 'unverified';
+      evidence = { ...source, markdown: md.markdown };
+    } catch {
+      return 'unverified';
+    }
+  }
+  if (digest(evidence.markdown) !== saved) return 'distinct';
+  if (matchesGeneratedCopy(page, blocks, canonical, evidence)) return 'duplicate';
   // A rendering difference in the old rich wrapper may be either cosmetic or human-authored.
   if (blocks[0]?.type === 'callout' || blocks.at(-1)?.type === 'toggle') return 'unverified';
   const copy = salvageLegacyPage(page, blocks);

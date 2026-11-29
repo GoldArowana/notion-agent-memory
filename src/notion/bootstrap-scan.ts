@@ -269,7 +269,7 @@ export async function scanLegacy(
         const blocks = await readNoteBlocks(request, id);
         const verdict =
           source && origin
-            ? readingEdition(row, blocks, canonical.get(origin)!, source)
+            ? await readingEdition(request, row, blocks, canonical.get(origin)!, source)
             : 'distinct';
         group.fingerprint = canonicalHash([
           group.fingerprint,

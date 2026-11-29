@@ -38,10 +38,16 @@ const par = (f, page, line) =>
   f.append(page.id, { type: 'paragraph', paragraph: { rich_text: rich(line) } });
 function scanner(f) {
   const calls = [],
-    warnings = [];
+    warnings = [],
+    markdown = new Map();
   const request = async (method, path) => {
     const [type, id, action] = path.split('?')[0].split('/');
     calls.push([method, type, id, action]);
+    if (type === 'pages' && action === 'markdown') {
+      assert.ok(path.endsWith('?markdown_version=v1'));
+      if (!markdown.has(id)) throw new Error('Unavailable export');
+      return structuredClone(markdown.get(id));
+    }
     if (type === 'blocks' && action === 'children')
       return {
         object: 'list',
@@ -65,6 +71,7 @@ function scanner(f) {
   return {
     calls,
     warnings,
+    markdown,
     run: (skip = [], inventory = false) =>
       scanLegacy(
         request,
@@ -180,6 +187,27 @@ test('reading projection deduplication depends on a readable original and actual
   assert.ok(g.archive && g.complete);
   assert.equal(g.notes.length, 0);
   assert.equal((await scan(true)).fingerprint, g.fingerprint);
+  assert.ok(!s.calls.some(([, , , action]) => action === 'markdown'));
+  original.properties.SchemaVersion = { type: 'number', number: 1 };
+  const legacyMarkdown = body + '\n';
+  copy.properties.正文校验.rich_text = rich(hash(legacyMarkdown));
+  const exportValue = {
+    id: original.id,
+    markdown: legacyMarkdown,
+    truncated: false,
+    unknown_block_ids: [],
+  };
+  assert.equal((await scan()).archive, false);
+  s.markdown.set(original.id, { ...exportValue, truncated: true });
+  assert.equal((await scan()).archive, false);
+  s.markdown.set(original.id, { ...exportValue, warnings: ['fixture'] });
+  assert.equal((await scan()).archive, false);
+  s.markdown.set(original.id, exportValue);
+  const full = await s.run();
+  assert.equal(full.groups.find((gr) => gr.id === c.db.id).notes[0].record.markdown, body);
+  const verified = full.groups.find((gr) => gr.id === r.db.id);
+  assert.ok(verified.archive && verified.notes.length === 0);
+  assert.equal((await scan(true)).fingerprint, verified.fingerprint);
   paragraph.paragraph.rich_text = rich(body + ' — human edit');
   const historical = await scan();
   assert.ok(historical.archive && historical.notes[0].record.tags.includes('legacy-reading'));
