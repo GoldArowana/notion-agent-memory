@@ -67,7 +67,7 @@ function parentForInsert(page: PageSnapshot, after?: string): string {
 
 // A public source may use stable query parameters for object IDs or formatting.
 // Never publish temporary signatures or bearer credentials as native Notion URLs.
-function externalEmbedUrl(value: string | undefined): string | null {
+export function externalEmbedUrl(value: string | undefined): string | null {
   if (!value) return null;
   const u = new URL(value);
   if (u.protocol !== 'https:' || u.username || u.password) return null;

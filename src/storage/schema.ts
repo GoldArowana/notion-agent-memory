@@ -5,8 +5,10 @@ import { propertiesHash } from '../notion/block-mapper.js';
 import { graphSchema, backfillKnowledgeEdges } from './knowledge-graph.js';
 import { transaction } from './transaction.js';
 import { migratePerception } from './perception-schema.js';
+import { migrateRetrieval } from './retrieval.js';
+import { vectorSchema } from '../search/vector-store.js';
 import { migrateAssets } from './asset-schema.js';
-import { SYNC_JOBS_SCHEMA_V3, migrateMirrorJobs } from './sync-jobs.js';
+import { SYNC_JOBS_SCHEMA_V3, migrateMirrorJobs, migrateEmbeddingJobs } from './sync-jobs.js';
 
 const migrations: (string | ((db: DatabaseSync) => void))[] = [
   `
@@ -119,6 +121,17 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [
     migrateAssets(db);
   },
   migratePerception,
+  (db) => {
+    db.exec(`ALTER TABLE write_operations ADD COLUMN repair_source_id TEXT;
+      CREATE INDEX pending_write_repairs ON write_operations(repair_source_id) WHERE repair_source_id IS NOT NULL;
+      UPDATE write_operations SET repair_source_id=(SELECT value FROM sync_state WHERE key='data_source_id')
+      WHERE action='create' AND state='completed' AND target_page_id IS NOT NULL
+      AND json_extract(result_json,'$.cache_refreshed')=0
+      AND NOT EXISTS (SELECT 1 FROM sources WHERE page_id=write_operations.target_page_id);`);
+    db.exec(vectorSchema);
+    migrateRetrieval(db);
+    migrateEmbeddingJobs(db);
+  },
 ];
 
 // The SQLite file header carries our ASCII "KBV2" application ID.

@@ -12,6 +12,17 @@ export function searchable(text: string): string {
   return tokenize(text).join(' ');
 }
 
+/** Recognize standalone ticket numbers, function names and qualified identifiers. */
+export function literalIdentifier(query: string): RegExp | undefined {
+  if (
+    !/^[\p{L}\d][\p{L}\d_.:/-]{1,127}$/u.test(query) ||
+    !(/[_.:/\d-]/.test(query) || /[a-z][A-Z]/.test(query))
+  )
+    return;
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?<![\\p{L}\\d_])' + escaped + '(?![\\p{L}\\d_])', 'iu');
+}
+
 export function matchExpression(query: string): string | null {
   const tokens = tokenize(query);
   if (!tokens.length) return null;
@@ -23,16 +34,18 @@ export function matchExpression(query: string): string | null {
 }
 
 /** Show original punctuation and case around a match even on a long OCR/PDF page. */
-export function matchedExcerpt(text: string, terms: readonly string[]): string {
-  if (text.length <= 400) return text;
+export function matchedExcerpt(text: string, terms: readonly string[], maxLength = 400): string {
+  if (text.length <= maxLength) return text;
   const lower = text.toLowerCase();
   let index = -1;
   for (const term of terms) {
     index = lower.indexOf(term);
     if (index !== -1) break;
   }
-  const start = Math.min(text.length - 400, Math.max(0, index - 100));
+  const start = Math.min(text.length - maxLength, Math.max(0, index - Math.floor(maxLength / 4)));
   return (
-    (start ? '…' : '') + text.slice(start, start + 400) + (start + 400 < text.length ? '…' : '')
+    (start ? '…' : '') +
+    text.slice(start, start + maxLength) +
+    (start + maxLength < text.length ? '…' : '')
   );
 }

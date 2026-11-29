@@ -238,6 +238,53 @@ test('only a capable scheduler spends attempts on mirrored media and analysis re
   assert.deepEqual(jobs.counts(), { queued: 1, running: 0, dead_letter: 0 });
 });
 
+test('embedding admission follows the current profile, preserves a page slot and dispatches the lease', async (t) => {
+  const { db, jobs, tick } = setup(t);
+  const source = randomUUID();
+  db.exec(`CREATE TABLE sources(page_id TEXT PRIMARY KEY,data_source_id TEXT,status TEXT);
+    CREATE TEMP TABLE active_data_sources(data_source_id TEXT PRIMARY KEY);
+    CREATE TABLE content_chunks(page_id TEXT,content_text TEXT);`);
+  db.prepare('INSERT INTO active_data_sources VALUES(?)').run(source);
+  for (let i = 0; i < 3; i++) {
+    const id = randomUUID();
+    db.prepare("INSERT INTO sources VALUES(?,?,'active')").run(id, source);
+    db.prepare("INSERT INTO content_chunks VALUES(?,'text')").run(id);
+    jobs.enqueue({ job_type: 'embed_chunks', target_id: id });
+  }
+  let enabled = false;
+  const gate = Promise.withResolvers(),
+    seen = [];
+  const engine = { sync: async () => seen.push('sync_page') };
+  const embed = async (id, job) => {
+    assert.equal(id, job.target_id);
+    assert.ok(job.lease_token);
+    seen.push(job.job_type);
+    await gate.promise;
+  };
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    embeddingEnabled: () => enabled,
+    runJob: (job) => runSyncJob(engine, job, undefined, undefined, embed),
+  });
+  scheduler.start();
+  await tick(5100);
+  assert.equal(db.prepare('SELECT sum(attempts) AS n FROM sync_jobs').get().n, 0);
+  enabled = true;
+  scheduler.wake();
+  await tick(1);
+  assert.deepEqual(seen, ['embed_chunks', 'embed_chunks']);
+  enabled = false;
+  jobs.enqueue({ job_type: 'sync_page', target_id: randomUUID() });
+  scheduler.wake();
+  await tick(1);
+  assert.deepEqual(seen, ['embed_chunks', 'embed_chunks', 'sync_page']);
+  gate.resolve();
+  await tick(1);
+  await scheduler.stop();
+  assert.deepEqual(jobs.counts(), { queued: 1, running: 0, dead_letter: 0 });
+});
+
 test('a sleeping webhook worker notices externally queued mirrors and reserves a lane for page sync', async (t) => {
   const { jobs, tick } = setup(t);
   const transfers = Promise.withResolvers(),

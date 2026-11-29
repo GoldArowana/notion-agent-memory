@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { normalizeId } from '../domain/types.js';
+import { hasEmbeddingText } from '../search/embedding-text.js';
 import { transaction } from './transaction.js';
 
-function tableSchema(name: 'sync_jobs' | 'sync_jobs_new', version: 3 | 4 | 5): string {
+function tableSchema(name: 'sync_jobs' | 'sync_jobs_new', version: 3 | 4 | 5 | 6): string {
   const types = ["'sync_page'", "'incremental_sweep'", "'tombstone_reconcile'"];
   if (version >= 4) types.push("'mirror_asset'");
   if (version >= 5) types.push("'analyze_asset'");
+  if (version >= 6) types.push("'embed_chunks'");
   return `CREATE TABLE ${name} (
     job_id TEXT PRIMARY KEY,
     job_type TEXT NOT NULL CHECK(job_type IN (${types.join(',')})),
@@ -30,11 +32,17 @@ const indexes = `
 `;
 const inbox =
   'CREATE TABLE sync_webhook_events (event_id TEXT PRIMARY KEY, received_at TEXT NOT NULL) STRICT;';
+const embeddingHistory =
+  "CREATE INDEX embedding_job_history ON sync_jobs(target_id) WHERE job_type='embed_chunks';";
+// Keep an opaque generation on each page job so a crashed or narrower worker
+// cannot leave old-profile failures suppressing backfill for another connection.
+const embeddingPayload =
+  "coalesce((SELECT json_object('generation',value) FROM sync_state WHERE key='embedding_generation'),'{}')";
 export const SYNC_JOBS_SCHEMA_V3 = tableSchema('sync_jobs', 3) + indexes + inbox;
-export const SYNC_JOBS_SCHEMA = tableSchema('sync_jobs', 5) + indexes + inbox;
+export const SYNC_JOBS_SCHEMA = tableSchema('sync_jobs', 6) + indexes + inbox + embeddingHistory;
 
 /** SQLite cannot amend a CHECK in place. The old and new job layouts have identical columns. */
-function migrateJobs(db: DatabaseSync, version: 4 | 5): void {
+function migrateJobs(db: DatabaseSync, version: 4 | 5 | 6): void {
   db.exec(tableSchema('sync_jobs_new', version));
   db.exec(`INSERT INTO sync_jobs_new SELECT * FROM sync_jobs;
     DROP TABLE sync_jobs; ALTER TABLE sync_jobs_new RENAME TO sync_jobs;`);
@@ -42,6 +50,41 @@ function migrateJobs(db: DatabaseSync, version: 4 | 5): void {
 }
 export const migrateMirrorJobs = (db: DatabaseSync): void => migrateJobs(db, 4);
 export const migrateAnalysisJobs = (db: DatabaseSync): void => migrateJobs(db, 5);
+
+export function migrateEmbeddingJobs(db: DatabaseSync): void {
+  // SQLite validates existing triggers during ALTER TABLE. Preserve the v5
+  // media cleanup trigger while the referenced queue temporarily has no name.
+  const cleanup = db
+    .prepare(
+      "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='retire_deleted_analysis'",
+    )
+    .get();
+  if (cleanup) db.exec('DROP TRIGGER retire_deleted_analysis');
+  migrateJobs(db, 6);
+  db.exec(embeddingHistory);
+  if (cleanup) db.exec(String(cleanup.sql));
+  const enabled = "EXISTS (SELECT 1 FROM sync_state WHERE key='embedding_profile')";
+  const time = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const schedule = `INSERT INTO sync_jobs(job_id,job_type,target_id,priority,status,next_run_at,payload_json,created_at,updated_at)
+    VALUES(lower(hex(randomblob(16))),'embed_chunks',NEW.page_id,0,'queued',${time},${embeddingPayload},${time},${time})
+    ON CONFLICT(job_type,target_id) WHERE status IN ('queued','running') DO UPDATE SET needs_followup=1
+    WHERE status='running' AND needs_followup=0;`;
+  const retire = `UPDATE sync_jobs SET status=CASE status WHEN 'queued' THEN 'completed' ELSE status END,
+    needs_followup=0,updated_at=${time} WHERE job_type='embed_chunks' AND target_id=OLD.page_id
+    AND status IN ('queued','running') AND NOT EXISTS
+    (SELECT 1 FROM content_chunks WHERE page_id=OLD.page_id AND ${hasEmbeddingText('content_text')});`;
+  db.exec(`
+    CREATE TRIGGER embedding_chunk_insert AFTER INSERT ON content_chunks
+      WHEN ${enabled} AND ${hasEmbeddingText('NEW.content_text')} BEGIN ${schedule} END;
+    CREATE TRIGGER embedding_chunk_update AFTER UPDATE OF content_hash,page_id ON content_chunks
+      WHEN ${enabled} AND (OLD.content_hash<>NEW.content_hash OR OLD.page_id<>NEW.page_id)
+      AND ${hasEmbeddingText('NEW.content_text')} BEGIN ${schedule} END;
+    CREATE TRIGGER embedding_chunk_move_or_empty AFTER UPDATE OF content_hash,page_id ON content_chunks
+      WHEN OLD.page_id<>NEW.page_id OR (OLD.content_hash<>NEW.content_hash AND NOT (${hasEmbeddingText('NEW.content_text')}))
+      BEGIN ${retire} END;
+    CREATE TRIGGER embedding_chunk_delete AFTER DELETE ON content_chunks BEGIN ${retire} END;
+  `);
+}
 
 export const JOB_LEASE_MS = 60_000;
 const MAX_ATTEMPTS = 5;
@@ -53,6 +96,14 @@ const unfinishedMirror = `SELECT 1 FROM media_assets a JOIN sources s USING(page
 const analyzable = `s.status='active' AND a.blob_sha256 IS NOT NULL AND a.modality IN ('image','audio','video','pdf')`;
 // Indexed media can still have a leased job after cache commit and before optional enrichment / ACK.
 const unfinishedAnalysis = `SELECT 1 FROM media_assets a JOIN sources s USING(page_id) WHERE ${analyzable}`;
+const hasChunks = `EXISTS (SELECT 1 FROM content_chunks c WHERE c.page_id=s.page_id AND ${hasEmbeddingText('c.content_text')})`;
+const embeddingPages = `SELECT s.page_id FROM sources s JOIN active_data_sources d USING(data_source_id)
+  WHERE s.status='active' AND ${hasChunks}`;
+
+export type EmbeddingEnabled = boolean | (() => boolean);
+function canEmbed(enabled: EmbeddingEnabled) {
+  return typeof enabled === 'function' ? enabled() : enabled;
+}
 
 export interface AnalysisCapabilities {
   vision: boolean;
@@ -73,7 +124,12 @@ function supportedModalities(caps?: AnalysisCapabilities): string {
 
 export interface JobInput {
   job_type:
-    'sync_page' | 'incremental_sweep' | 'tombstone_reconcile' | 'mirror_asset' | 'analyze_asset';
+    | 'sync_page'
+    | 'incremental_sweep'
+    | 'tombstone_reconcile'
+    | 'mirror_asset'
+    | 'analyze_asset'
+    | 'embed_chunks';
   target_id: string;
   priority?: number;
   payload?: Record<string, unknown>;
@@ -113,6 +169,42 @@ export class SyncJobs {
 
   enqueue(input: JobInput): string {
     return transaction(this.db, () => this.upsert(input, iso(this.now()), false));
+  }
+
+  /** Transfer confirmed cache repairs to the read-only sync queue. A failed INSERT rolls
+   * back its acknowledgement, leaving the original write receipt available for replay. */
+  recoverWriteRepairs(): boolean {
+    try {
+      const pending = this.db
+        .prepare(
+          `SELECT operation_id,target_page_id FROM write_operations
+        JOIN active_data_sources ON data_source_id=repair_source_id
+        WHERE repair_source_id IS NOT NULL ORDER BY write_operations.rowid LIMIT 64`,
+        )
+        .all();
+      if (!pending.length) return true;
+      const ack = this.db
+        .prepare(`UPDATE write_operations SET repair_source_id=NULL WHERE operation_id=?
+        AND repair_source_id IN (SELECT data_source_id FROM active_data_sources)`);
+      const followup = this.db.prepare(
+        "UPDATE sync_jobs SET needs_followup=1 WHERE job_id=? AND status='running'",
+      );
+      transaction(this.db, () => {
+        for (const row of pending) {
+          if (!ack.run(row.operation_id!).changes) continue;
+          const job = this.upsert(
+            { job_type: 'sync_page', target_id: String(row.target_page_id), priority: 80 },
+            iso(this.now()),
+            false,
+          );
+          // Keep the webhook's existing minimum edit time, even when that job is leased.
+          followup.run(job);
+        }
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Called within the page snapshot transaction. A changed binding needs a new pass even if leased. */
@@ -157,9 +249,12 @@ export class SyncJobs {
     });
   }
 
-  private upsert(input: JobInput, time: string, event: boolean): string {
+  private upsert(input: JobInput, time: string, event: boolean, embeddingReceipt = '{}'): string {
     const target = normalizeId(input.target_id);
-    const payload = JSON.stringify(input.job_type === 'analyze_asset' ? {} : (input.payload ?? {}));
+    const payload =
+      input.job_type === 'embed_chunks'
+        ? embeddingReceipt
+        : JSON.stringify(input.job_type === 'analyze_asset' ? {} : (input.payload ?? {}));
     const row = this.db
       .prepare(
         `
@@ -187,17 +282,89 @@ export class SyncJobs {
   }
 
   /** Allocate a new lease token and count an attempt in the same transaction as the claim. */
-  claim(onlyPages = false, capabilities?: AnalysisCapabilities): ClaimedJob | null {
-    return this.claimMatching(this.workerFilter(onlyPages, capabilities));
+  claim(
+    onlyPages = false,
+    capabilities?: AnalysisCapabilities,
+    embedding: EmbeddingEnabled = false,
+  ): ClaimedJob | null {
+    return this.claimMatching(() => this.workerFilter(onlyPages, capabilities, embedding));
   }
 
-  private workerFilter(onlyPages: boolean, capabilities?: AnalysisCapabilities): string {
+  private workerFilter(
+    onlyPages: boolean,
+    capabilities: AnalysisCapabilities | undefined,
+    embedding: EmbeddingEnabled,
+  ): string {
     if (onlyPages) return "AND job_type='sync_page'";
     const allow = supportedModalities(capabilities) !== '0';
     const analysis = allow
       ? `AND (job_type<>'analyze_asset' OR EXISTS (${this.analysisQuery(capabilities)} AND a.block_id=sync_jobs.target_id))`
       : "AND job_type<>'analyze_asset'";
-    return this.assetEligibility() + ' ' + analysis;
+    const vectors = canEmbed(embedding)
+      ? `AND (job_type<>'embed_chunks' OR EXISTS (${embeddingPages} AND s.page_id=sync_jobs.target_id))`
+      : "AND job_type<>'embed_chunks'";
+    return this.assetEligibility() + ' ' + analysis + ' ' + vectors;
+  }
+
+  /** Reconcile missing embeddings on startup or after a profile change. An
+   * ordinary restart respects terminal failures and a live worker's backoff. */
+  requestEmbeddings(pageIds: readonly string[], manual = false): void {
+    if (!pageIds.length) return;
+    transaction(this.db, () => {
+      const eligible = this.db.prepare(embeddingPages + ' AND s.page_id=?');
+      const prior = this.db.prepare(
+        "SELECT status,payload_json FROM sync_jobs WHERE job_type='embed_chunks' AND target_id=? ORDER BY rowid DESC LIMIT 1",
+      );
+      const expedite = this.db.prepare(
+        "UPDATE sync_jobs SET next_run_at=?, attempts=CASE WHEN ? THEN 0 ELSE attempts END WHERE job_id=? AND status='queued'",
+      );
+      const time = iso(this.now());
+      const receipt = String(
+        this.db.prepare(`SELECT ${embeddingPayload} AS payload`).get()!.payload,
+      );
+      for (const pageId of pageIds) {
+        const id = normalizeId(pageId);
+        if (!eligible.get(id)) continue;
+        const previous = prior.get(id);
+        const changed = previous !== undefined && previous.payload_json !== receipt;
+        const refresh = manual || changed;
+        if (!refresh && previous?.status === 'dead_letter') continue;
+        const jobId = this.upsert(
+          { job_type: 'embed_chunks', target_id: id },
+          time,
+          refresh,
+          receipt,
+        );
+        if (refresh) expedite.run(time, Number(changed), jobId);
+      }
+    });
+  }
+
+  claimEmbedding(
+    filter: { page_id?: string; data_source_id?: string; dueByMs?: number } = {},
+    enabled: EmbeddingEnabled = true,
+  ): ClaimedJob | null {
+    const ids: string[] = [];
+    let scope = embeddingPages + ' AND s.page_id=sync_jobs.target_id';
+    if (filter.page_id !== undefined) {
+      scope += ' AND s.page_id=?';
+      ids.push(normalizeId(filter.page_id));
+    }
+    if (filter.data_source_id !== undefined) {
+      scope += ' AND s.data_source_id=?';
+      ids.push(normalizeId(filter.data_source_id));
+    }
+    return transaction(this.db, () => {
+      if (!canEmbed(enabled)) return null;
+      const now = this.now();
+      this.recover(now);
+      return this.leaseNext(
+        `AND job_type='embed_chunks' AND EXISTS (${scope})`,
+        ids,
+        filter.dueByMs ?? now,
+        now,
+      );
+    });
   }
 
   private analysisQuery(capabilities?: AnalysisCapabilities): string {
@@ -273,11 +440,15 @@ export class SyncJobs {
     );
   }
 
-  private claimMatching(filter: string, ids: string[] = [], dueByMs = Infinity): ClaimedJob | null {
+  private claimMatching(
+    filter: string | (() => string),
+    ids: string[] = [],
+    dueByMs = Infinity,
+  ): ClaimedJob | null {
     return transaction(this.db, () => {
       const now = this.now();
       this.recover(now);
-      return this.leaseNext(filter, ids, dueByMs, now);
+      return this.leaseNext(typeof filter === 'function' ? filter() : filter, ids, dueByMs, now);
     });
   }
 
@@ -374,7 +545,9 @@ export class SyncJobs {
           ? 'Asset mirror failed'
           : row.job_type === 'analyze_asset'
             ? 'Asset analysis failed'
-            : message.slice(0, 512),
+            : row.job_type === 'embed_chunks'
+              ? 'Chunk embedding failed'
+              : message.slice(0, 512),
       );
       return true;
     });
@@ -385,15 +558,13 @@ export class SyncJobs {
     // An already bound or removed attachment has no transfer left to retry.
     const remaining =
       row.job_type === 'mirror_asset'
-        ? unfinishedMirror
+        ? unfinishedMirror + ' AND a.block_id=?'
         : row.job_type === 'analyze_asset'
-          ? unfinishedAnalysis
-          : null;
-    if (
-      this.assetScope &&
-      remaining &&
-      !this.db.prepare(remaining + ' AND a.block_id=?').get(row.target_id)
-    ) {
+          ? unfinishedAnalysis + ' AND a.block_id=?'
+          : row.job_type === 'embed_chunks'
+            ? `SELECT 1 FROM sources s JOIN data_sources d USING(data_source_id) WHERE s.page_id=? AND s.status='active' AND d.enabled=1 AND ${hasChunks}`
+            : null;
+    if (this.assetScope && remaining && !this.db.prepare(remaining).get(row.target_id)) {
       this.db
         .prepare(
           `UPDATE sync_jobs SET status='completed', needs_followup=0,
@@ -421,6 +592,7 @@ export class SyncJobs {
         },
         iso(now),
         false,
+        row.payload_json,
       );
     }
   }
@@ -437,11 +609,15 @@ export class SyncJobs {
     return transaction(this.db, () => this.recover(this.now()));
   }
 
-  nextDelayMs(onlyPages = false, capabilities?: AnalysisCapabilities): number | null {
+  nextDelayMs(
+    onlyPages = false,
+    capabilities?: AnalysisCapabilities,
+    embedding: EmbeddingEnabled = false,
+  ): number | null {
     const row = this.db
       .prepare(
         `SELECT min(due) AS due FROM (
-      SELECT min(next_run_at) AS due FROM sync_jobs WHERE status='queued' ${this.workerFilter(onlyPages, capabilities)}
+      SELECT min(next_run_at) AS due FROM sync_jobs WHERE status='queued' ${this.workerFilter(onlyPages, capabilities, embedding)}
       UNION ALL SELECT min(lease_expires_at) FROM sync_jobs WHERE status='running'
     )`,
       )

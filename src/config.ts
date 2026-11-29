@@ -2,6 +2,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadAssetConfig } from './assets/config.js';
 import { loadAiConfig } from './ai/provider.js';
+import { loadEmbeddingConfig } from './ai/embeddings.js';
+import { loadHttpConfig } from './transports/http-config.js';
 import { normalizeId } from './domain/types.js';
 
 const roles = ['sources', 'notes', 'entities', 'general'] as const;
@@ -63,11 +65,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     ) ?? 0;
   const webhookSecret = env.NOTION_WEBHOOK_SECRET?.trim();
   const verificationFile = env.KB_WEBHOOK_VERIFICATION_FILE?.trim();
-  if (webhookPort && !webhookSecret && !verificationFile)
+  const transport = loadHttpConfig(env);
+  if (transport.transport === 'stdio' && webhookPort && !webhookSecret && !verificationFile)
     throw new Error(
       'KB_WEBHOOK_PORT requires NOTION_WEBHOOK_SECRET or KB_WEBHOOK_VERIFICATION_FILE for initial verification',
     );
   return {
+    ...transport,
     token,
     dataSourceId,
     ...extraSources(env.KB_EXTRA_DATA_SOURCE_IDS, dataSourceId),
@@ -75,6 +79,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     cachePath,
     ...loadAssetConfig(env, cachePath),
     ai: loadAiConfig(env),
+    embeddings: loadEmbeddingConfig(env),
     enableWrites,
     autoEnrichNotion,
     intervalSeconds,

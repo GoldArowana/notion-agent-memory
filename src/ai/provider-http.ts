@@ -30,7 +30,7 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderCo
   return config;
 }
 
-function baseUrl(raw: string, name: string): string {
+export function baseUrl(raw: string, name: string): string {
   let url: URL;
   try {
     url = new URL(raw);
@@ -91,16 +91,27 @@ export async function post(
   context: RequestContext,
 ) {
   if (!endpoint.key) throw new Error('AI provider is unconfigured for this modality');
-  const timeout = AbortSignal.timeout(timeoutMs);
+  return postProviderJson(endpoint.base + path, endpoint.key, body, context);
+}
+
+/** Call a configured provider without following redirects or retaining remote error bodies. */
+export async function postProviderJson(
+  url: string,
+  key: string | undefined,
+  body: string | FormData,
+  context: RequestContext,
+  requestTimeoutMs = timeoutMs,
+) {
+  const timeout = AbortSignal.timeout(requestTimeoutMs);
   const deadline = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
   deadline.throwIfAborted();
   context.beforeRequest?.();
   let response: Response;
   try {
-    response = await fetch(endpoint.base + path, {
+    response = await fetch(url, {
       method: 'POST',
       headers: {
-        authorization: 'Bearer ' + endpoint.key,
+        ...(key ? { authorization: 'Bearer ' + key } : {}),
         ...(typeof body === 'string' ? { 'content-type': 'application/json' } : {}),
       },
       body,

@@ -18,6 +18,18 @@ Use `KB_EXTRA_DATA_SOURCE_IDS` for additional sources. Bare UUIDs have role `gen
 
 The cache holds page text, file URLs, and mutation receipts. Give the server a private directory on a local disk where SQLite can create the database and its WAL side files. Use a single writer service for a given workflow. Separate host caches have separate operation ledgers.
 
+### Recommended three-database layout
+
+Create the three databases under the same root page and connect the integration to all three. Use **Sources** as the hub. The following relation column names are examples you can create in Notion.
+
+| Database     | Registry role      | Contents and relations                                                                                                                                         |
+| ------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Sources**  | Primary, `sources` | One page per paper, recording, document or capture. Add a **Mentions** relation to **Entities** to link the people, tools or concepts discussed in the source. |
+| **Notes**    | Extra, `notes`     | One page per finding or decision. Add an **Evidence** relation to **Sources** and select the pages that substantiate the note.                                 |
+| **Entities** | Extra, `entities`  | One canonical page per person, organization or concept. Show the reverse of **Mentions** in Notion if you want linked sources visible on each entity page.     |
+
+Set `NOTION_DATA_SOURCE_ID` to the Sources data source UUID and register the other two with `KB_EXTRA_DATA_SOURCE_IDS=notes=<notes-uuid>,entities=<entities-uuid>`. These roles label the registry. New pages created through `kb_create_page` or HTTP capture go to the primary source. The sync engine reads actual Notion relation properties and inline page mentions to build the graph. After syncing, try `kb_get_neighbors` on a linked source page to see its notes and entities.
+
 ## Table properties
 
 The only required property is Notion's built-in title. Its display name can be anything. The integration discovers it by its property type and detects the optional fields by name without regard to capitalization.
@@ -85,9 +97,64 @@ node --env-file=/absolute/private/path/worker.env dist/index.js --sync-worker
 
 A standalone worker requires polling or a webhook port. A webhook-only worker wakes on a notification and checks periodically for jobs submitted through other cache connections. Use one listener per port. For a separate stdio client sharing the cache, keep the same Notion, registry and vault settings and omit the worker port and polling interval.
 
-1. Set `KB_WEBHOOK_PORT` and route a public HTTPS endpoint to `http://127.0.0.1:<port>/webhooks/notion`. The built-in listener binds to loopback.
+1. For the standalone worker, set `KB_WEBHOOK_PORT` and route a public HTTPS endpoint to `http://127.0.0.1:<port>/webhooks/notion`. For the unified HTTP daemon below, route the same path to `KB_HTTP_PORT`. It uses a single listener.
 2. During registration, set `KB_WEBHOOK_VERIFICATION_FILE` to a **new file in an existing private directory**, leave `NOTION_WEBHOOK_SECRET` unset and start the receiver. Create the subscription in Notion. The handshake writes its token once. Windows uses the directory's inherited ACL.
 3. Confirm the token in the Notion subscription UI. Configure that verified value as `NOTION_WEBHOOK_SECRET`, remove the capture-file setting, then restart. The receiver checks an HMAC-SHA256 of the original request bytes using a constant-time comparison. [Notion webhook verification](https://developers.notion.com/reference/webhooks)
 4. Subscribe to page creation, content and property updates, deletion, restoration, moves and permission updates. Events may be delayed, aggregated or reordered. Each accepted event commits its deduplication receipt and jobs together; the worker reads current Notion state. [Notion event delivery](https://developers.notion.com/reference/webhooks-events-delivery)
 
 Use `kb_status` for queue counts and each source's last inventory. Jobs carry renewable leases. Failures retry with exponential backoff and enter `dead_letter` after five attempts. The local `sync_jobs` table records the last error. After correcting its cause, run a targeted or source sync to repair the index. Background work updates the local cache even when remote write tools are disabled.
+
+## Unified HTTP daemon for shared clients
+
+A single Node 24 process can serve multiple MCP clients, receive captures and handle signed Notion events using one cache and operation ledger. Add these settings to the private environment file that holds the Notion connection. Generate a dedicated random bearer token, for example with `openssl rand -hex 32`, and store it in the server and authorized clients. Keep the Notion integration token and webhook signing secret separate.
+
+```dotenv
+KB_TRANSPORT=http
+KB_HTTP_HOST=127.0.0.1
+KB_HTTP_PORT=8787
+KB_HTTP_AUTH_TOKEN=<dedicated-random-token>
+KB_HTTP_PUBLIC_ORIGIN=https://kb.example.org
+KB_ENABLE_WRITES=true
+```
+
+Set `KB_ENABLE_WRITES=true` when clients should be able to change Notion. For loopback-only access, omit `KB_HTTP_PUBLIC_ORIGIN`. Start from the built project directory.
+
+```sh
+node --env-file=/absolute/private/path/http.env dist/index.js
+```
+
+| Route                   | Access and behavior                                                                                                                                                                                                                             |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/mcp`                  | Configure a Streamable HTTP client with the endpoint URL and `Authorization: Bearer <token>`. Clients share the service's active data sources and configured write authority.                                                                   |
+| `POST /api/v1/capture`  | Send the same bearer credential and `Content-Type: application/json`. The server requires write access and a JSON body up to 1 MiB.                                                                                                             |
+| `POST /webhooks/notion` | Configure the verification file during registration and then the signing secret as described above. The route checks `X-Notion-Signature` against the original request bytes once registered. Notion sends this request without a bearer token. |
+| `GET /healthz`          | Returns `{"status":"ok"}` for a live daemon. Use authenticated `kb_status` to inspect source sync, queue state and embedding coverage.                                                                                                          |
+
+For external clients, terminate TLS on a reverse proxy and bind the daemon to loopback. Set `KB_HTTP_PUBLIC_ORIGIN` to the exact external HTTPS origin including its nondefault port, if any. Forward the original `Host`, `Origin`, `Authorization` and `X-Notion-Signature` headers and preserve the webhook body bytes. The daemon validates the actual `Host` and any supplied `Origin`. In an Nginx TLS server block the upstream location can use the following settings.
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_buffering off;
+}
+```
+
+The HTTP daemon starts its queue worker automatically. Set `KB_BACKGROUND_SYNC_INTERVAL_SECONDS` if it should also poll Notion. A local stdio MCP client can use `kb_sync` and `kb_index_embeddings` on demand. The standalone `--sync-worker` in stdio mode processes background jobs and can expose the dedicated webhook port. Use the unified daemon when clients need `/mcp` or REST over HTTP.
+
+### Capture a page and replay its receipt
+
+With `KB_HTTP_AUTH_TOKEN` set in the client's environment, run the following in a POSIX shell. Generate the JSON file once for this capture, keeping its UUID for retries.
+
+```sh
+node -e 'const {randomUUID}=require("node:crypto"); console.log(JSON.stringify({operation_id:randomUUID(),title:"Field interview",markdown:"## Finding\nThe new intake process takes two minutes.",url:"https://example.org/interview"}))' > capture.json
+curl --fail-with-body -sS https://kb.example.org/api/v1/capture \
+  -H "Authorization: Bearer $KB_HTTP_AUTH_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @capture.json
+```
+
+Provide at least one of `title`, `markdown`, `url` or `media_url`. The daemon can derive a title from the first Markdown line or a URL hostname. `url` adds a bookmark. `media_url` adds a native media block and must point to a durable HTTPS URL. You can specify its `modality` and `caption`. To set `scope` or `tags`, add the corresponding optional table properties. The successful create returns the page ID and operation receipt. For additions to an existing page, use the `kb_append_blocks` MCP tool with the page's current precondition. Eligible media mirror in the background, analysis runs when its provider is configured, and an active embedding provider indexes new or changed text. Follow progress with `kb_status`.
+
+If a response is lost, resend the **same file to the same service**. A completed write replays its stored receipt. Reusing a UUID with a different effective request returns `409`. An uncertain remote write requires checking the Notion page and original operation ledger before further action. A missing or invalid bearer credential returns `401`. With a valid credential and disabled writes, capture returns `403`.

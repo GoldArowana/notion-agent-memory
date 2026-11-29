@@ -2,6 +2,9 @@
 
 ## 2.0.0 (unreleased)
 
+- Search text and media with multilingual BM25, optional embeddings, graph-aware reciprocal rank fusion and optional reranking. Schema 6 indexes only changed passages and retains their citations. Review possible duplicates or contradictions before creating a page.
+- Serve Streamable HTTP MCP, authenticated quick capture, signed Notion events and health on one port. Stdio clients can keep their existing configuration.
+
 - Index image OCR, PDF pages and time-aligned audio/video transcripts. Reuse AI results by content hash and optionally publish a companion note beside the original media. Schema 5 retains existing text search, media and write receipts.
 
 - Mirror media to a local or S3-compatible content-addressed vault, recover expired Notion file URLs and ingest native media with searchable captions. Schema 4 preserves previous media processing results.

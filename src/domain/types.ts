@@ -63,6 +63,11 @@ export interface PageSnapshot {
 }
 export interface SearchInput {
   query: string;
+  mode?: 'hybrid' | 'lexical' | 'semantic';
+  data_source_id?: string;
+  date_range?: { from?: string; to?: string };
+  recency_boost?: boolean;
+  rerank?: boolean;
   scope?: string;
   kind?: Kind;
   tags?: string[];
@@ -83,6 +88,7 @@ export interface PageFields {
   markdown?: string;
 }
 export interface CreateInput extends PageFields {
+  dedup_check?: boolean;
   operation_id: string;
   title: string;
 }
@@ -138,6 +144,9 @@ export function canonicalHash(value: unknown): string {
 
 /** No remote change was applied. */
 export class DefinitiveWriteError extends Error {}
+
+/** The caller submitted a different request under an existing idempotency key. */
+export class OperationConflictError extends DefinitiveWriteError {}
 
 /** The remote service may have applied part or all of a mutation. Reconciliation is required. */
 export class UncertainWriteError extends Error {}

@@ -4,8 +4,13 @@ import { chunksForExtraction, contentDigest, estimateTokens } from '../ai/segmen
 import type { StoredAsset } from './asset-store.js';
 import { searchable } from './segmenter.js';
 
-// FTS keeps its original BM25 columns and rowids. The searchable projection is
-// tokenized for FTS5; content_chunks retains the verbatim text for citations and embeddings.
+/** All recall paths use this predicate on content_chunks AS u to fence superseded extraction revisions. */
+export const isCurrentChunk = `(u.asset_id IS NULL OR EXISTS(
+  SELECT 1 FROM media_assets m JOIN blob_ai_extractions e USING(blob_sha256)
+  WHERE m.asset_id=u.asset_id AND m.ai_revision=e.revision))`;
+
+// Search rowids survive migrations. FTS indexes segmented text while content_chunks
+// retains verbatim text for citations and embeddings.
 const chunkSchema = `
   CREATE TABLE content_chunks (
     chunk_id TEXT PRIMARY KEY,
@@ -58,7 +63,10 @@ type Chunk =
 export class ContentChunks {
   private readonly save: StatementSync;
   private readonly project: StatementSync;
-  constructor(private readonly db: DatabaseSync) {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly withHeadings = true,
+  ) {
     this.save = db.prepare(`INSERT INTO content_chunks
     (chunk_id,page_id,block_id,asset_id,chunk_kind,chunk_index,heading_path,start_ms,end_ms,page_number,speaker,content_text,token_estimate,content_hash)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chunk_id) DO UPDATE SET
@@ -68,10 +76,15 @@ export class ContentChunks {
     WHERE (page_id,heading_path,start_ms,end_ms,page_number,speaker,content_hash) IS NOT
       (excluded.page_id,excluded.heading_path,excluded.start_ms,excluded.end_ms,excluded.page_number,excluded.speaker,excluded.content_hash)`);
 
+    // During the historical v4→v5 migration the heading column does not exist yet.
+    const fields = withHeadings
+      ? ['title', 'tags', 'content', 'heading']
+      : ['title', 'tags', 'content'];
     this.project =
-      db.prepare(`INSERT INTO search_chunks(rowid,chunk_id,page_id,block_id,title,tags,content)
-    VALUES(?,?,?,?,?,?,?) ON CONFLICT(chunk_id) DO UPDATE SET title=excluded.title, tags=excluded.tags, content=excluded.content
-    WHERE (title,tags,content) IS NOT (excluded.title,excluded.tags,excluded.content)`);
+      db.prepare(`INSERT INTO search_chunks(rowid,chunk_id,page_id,block_id,${fields.join(',')})
+      VALUES(?,?,?,?,${fields.map(() => '?').join(',')}) ON CONFLICT(chunk_id) DO UPDATE SET
+      ${fields.map((key) => key + '=excluded.' + key).join(',')}
+      WHERE (${fields.join(',')}) IS NOT (${fields.map((key) => 'excluded.' + key).join(',')})`);
   }
 
   private write(
@@ -130,6 +143,7 @@ export class ContentChunks {
       projection.title,
       projection.tags,
       projection.content,
+      ...(this.withHeadings ? [searchable((JSON.parse(path) as string[]).join(' '))] : []),
     );
   }
 
@@ -141,6 +155,7 @@ export class ContentChunks {
       .get(asset.block_id, asset.page_id);
     if (!meta) throw new Error('Media block is missing from the index');
     const path = String(meta.path ?? '[]');
+    const heading = searchable((JSON.parse(path) as string[]).join(' '));
     // The same MP4/WebM blob can be embedded as either native audio or video.
     // Reuse its observed timeline and attribute hits to the actual Notion block.
     const timed = extraction.modality === 'audio' || extraction.modality === 'video';
@@ -173,6 +188,7 @@ export class ContentChunks {
           '',
           '',
           searchable(chunk.content_text),
+          heading,
         );
     }
     return changed;
@@ -200,7 +216,7 @@ export function migrateContentChunks(db: DatabaseSync): void {
     DROP INDEX chunks_by_page; DROP INDEX page_title_chunk; ALTER TABLE search_chunks RENAME TO search_chunks_v4;` +
       chunkSchema,
   );
-  const chunks = new ContentChunks(db);
+  const chunks = new ContentChunks(db, false);
   const rows =
     db.prepare(`SELECT c.*, s.title AS page_title,b.plain_text, json_extract(b.rich_metadata_json,'$.heading_path') AS path,
     m.transcript_or_ocr FROM search_chunks_v4 c JOIN sources s USING(page_id)

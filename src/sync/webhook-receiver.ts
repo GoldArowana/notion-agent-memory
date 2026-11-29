@@ -1,11 +1,11 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
-import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
+import type { IncomingMessage, RequestListener } from 'node:http';
+import { BodyLimitError, readBody, rejectRequest } from '../transports/http-body.js';
 import { normalizeId, NOTION_ID_PATTERN } from '../domain/types.js';
 import type { JobInput, SyncJobs } from '../storage/sync-jobs.js';
 
 const maxBodyBytes = 1024 * 1024;
-const rejectDrainMs = 1_000;
 const events = new Set([
   'page.created',
   'page.content_updated',
@@ -47,44 +47,6 @@ class HttpError extends Error {
   }
 }
 
-async function readBody(request: IncomingMessage): Promise<Buffer> {
-  if (Number(request.headers['content-length']) > maxBodyBytes) throw new HttpError(413);
-  const chunks: Buffer[] = [];
-  let size = 0;
-  // The error response owns the remaining input when a streaming upload crosses the limit.
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    const buffer: Buffer = chunk;
-    size += buffer.length;
-    if (size > maxBodyBytes) throw new HttpError(413);
-    chunks.push(buffer);
-  }
-  return Buffer.concat(chunks, size);
-}
-
-function rejectRequest(request: IncomingMessage, response: ServerResponse, status: number) {
-  response.writeHead(status, { Connection: 'close', 'Content-Length': 0 });
-  if (request.complete || request.destroyed) {
-    response.end();
-    return;
-  }
-  // Closing a socket with unread upload bytes can reset TCP before the client sees
-  // the response. Send the complete HTTP response headers now, discard incoming
-  // bytes without buffering, and allow only a short grace period before closing.
-  response.flushHeaders();
-  const timer = setTimeout(finish, rejectDrainMs).unref();
-  function finish() {
-    clearTimeout(timer);
-    request.off('end', finish);
-    request.off('close', finish);
-    response.off('close', finish);
-    response.end();
-  }
-  request.once('end', finish);
-  request.once('close', finish);
-  response.once('close', finish);
-  request.resume();
-}
-
 function validSignature(secret: string, raw: Buffer, header: string | undefined): boolean {
   if (!header || !/^sha256=[a-fA-F0-9]{64}$/.test(header)) return false;
   const expected = createHmac('sha256', secret).update(raw).digest();
@@ -100,7 +62,7 @@ export function createWebhookHandler(options: WebhookOptions): RequestListener {
   async function receive(request: IncomingMessage): Promise<number> {
     const header = request.headers['x-notion-signature'];
     if (options.secret && typeof header !== 'string') throw new HttpError(401);
-    const raw = await readBody(request);
+    const raw = await readBody(request, maxBodyBytes);
     if (
       options.secret &&
       !validSignature(options.secret, raw, typeof header === 'string' ? header : undefined)
@@ -178,7 +140,8 @@ export function createWebhookHandler(options: WebhookOptions): RequestListener {
     try {
       response.writeHead(await receive(request)).end();
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : 503;
+      const status =
+        error instanceof BodyLimitError ? 413 : error instanceof HttpError ? error.status : 503;
       rejectRequest(request, response, status);
     }
   };

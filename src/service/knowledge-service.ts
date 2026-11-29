@@ -24,6 +24,9 @@ import { SyncEngine, type SyncApi, type SyncInput } from '../sync/sync-engine.js
 
 import type { AssetMirrorService } from '../assets/mirror-service.js';
 import type { AnalysisService } from '../ai/analysis-service.js';
+import type { EmbeddingIndex } from '../search/embedding-index.js';
+import type { HybridSearch } from '../search/hybrid-search.js';
+import { draftText, findSimilarOrConflicts, type GovernanceInput } from './governance.js';
 import { ingestMedia, type IngestMediaInput, type NativeMedia } from './media-ingestion.js';
 import { replayResult } from './write-receipt.js';
 
@@ -51,6 +54,8 @@ interface ServiceOptions {
   enableWrites: boolean;
   assets?: AssetMirrorService;
   analysis?: AnalysisService;
+  embeddings?: EmbeddingIndex;
+  hybrid?: HybridSearch;
   autoEnrichNotion?: boolean;
 }
 
@@ -175,6 +180,7 @@ export class KnowledgeService {
     this.dataSourceId = normalizeId(options.dataSourceId);
     const extraIds = (options.extraDataSourceIds ?? []).map(normalizeId);
     this.store.bind(this.dataSourceId, extraIds, options.extraDataSourceRoles);
+    this.store.jobs.recoverWriteRepairs();
     this.syncEngine = new SyncEngine(store, api);
   }
 
@@ -205,6 +211,7 @@ export class KnowledgeService {
       sync_jobs: this.store.jobs.counts(),
       knowledge_edges: this.store.graph.count(),
       vault: this.store.assets.metrics(),
+      embeddings: this.options.embeddings?.status() ?? this.store.vectors.coverage(null),
       ai_provider: this.options.analysis?.status() ?? {
         status: 'unconfigured',
         vision: false,
@@ -318,7 +325,19 @@ export class KnowledgeService {
   }
 
   search(input: SearchInput) {
+    if (this.options.hybrid) return this.options.hybrid.search(input);
+    if (input.mode === 'semantic')
+      throw new Error('Semantic search requires configured embeddings');
     return this.store.search(input);
+  }
+
+  indexEmbeddings(input: { page_id?: string; data_source_id?: string } = {}) {
+    if (!this.options.embeddings) throw new Error('Embedding provider is unconfigured');
+    return this.options.embeddings.index(input);
+  }
+
+  findSimilarOrConflicts(input: GovernanceInput) {
+    return findSimilarOrConflicts(input, this.store, (query) => this.search(query));
   }
 
   private usableCachedPage(id: string) {
@@ -350,7 +369,27 @@ export class KnowledgeService {
 
   async createPage(input: CreateInput) {
     validateContent(input);
-    return this.write('create', input, () => this.api.createPage(input));
+    const { dedup_check, ...fields } = input;
+    return this.write(
+      'create',
+      input,
+      () => this.api.createPage(fields),
+      dedup_check
+        ? async () => {
+            const matches = await this.findSimilarOrConflicts({
+              text: draftText(fields),
+              ...(fields.scope === undefined ? {} : { scope: fields.scope }),
+            });
+            return matches.length
+              ? {
+                  created: false as const,
+                  operation_id: normalizeId(input.operation_id),
+                  similar_or_conflicts: matches,
+                }
+              : null;
+          }
+        : undefined,
+    );
   }
 
   async updatePage(input: UpdateInput) {
@@ -424,13 +463,14 @@ export class KnowledgeService {
     return page;
   }
 
-  private async write(
+  private async write<T = never>(
     action: Action,
     input: CreateInput | UpdateInput | ArchiveInput | AppendBlocksInput,
     mutate: (
       current?: PageSnapshot,
     ) => Promise<{ id: string; telemetry?: ReconcileStats; noChanges?: true }>,
-  ): Promise<WriteResult> {
+    preCreateCheck?: () => Promise<T | null>,
+  ): Promise<WriteResult | T> {
     if (!this.options.enableWrites) throw new Error('Writes are disabled');
     const operationId = normalizeId(input.operation_id);
     const target = 'page_id' in input ? input.page_id : null;
@@ -442,7 +482,11 @@ export class KnowledgeService {
         action === 'append' ? 'update' : action,
         target,
       );
-      if (!fresh) return replayResult<WriteResult>(operation);
+      if (!fresh) {
+        const receipt = replayResult<WriteResult>(operation);
+        if (action === 'create' && !receipt.cache_refreshed) this.store.jobs.recoverWriteRepairs();
+        return receipt;
+      }
       const recordFailure = (error: unknown) => {
         this.store.settleOperation(operationId, 'failed', {
           message: error instanceof Error ? error.message : 'Write failed',
@@ -459,6 +503,15 @@ export class KnowledgeService {
         await this.api.validateSchema(owner);
         if (!this.store.isSourceActive(owner))
           throw new DefinitiveWriteError('Page is outside the active data sources');
+        if (preCreateCheck) {
+          const review = await preCreateCheck();
+          if (review !== null) {
+            this.store.releaseUnsentOperation(operationId, hash);
+            return review;
+          }
+          if (!this.store.isSourceActive(owner))
+            throw new DefinitiveWriteError('Page is outside the active data sources');
+        }
       } catch (error) {
         // A transient read failure happened before any mutation was dispatched.
         if (error instanceof DefinitiveWriteError) recordFailure(error);
@@ -508,7 +561,10 @@ export class KnowledgeService {
         // The remote operation has succeeded. Cache repair must never replay a mutation.
         result.cache_refreshed = false;
       }
-      this.store.settleOperation(operationId, 'completed', result, id);
+      const repairSource =
+        action === 'create' && !result.cache_refreshed ? this.dataSourceId : undefined;
+      this.store.settleOperation(operationId, 'completed', result, id, repairSource);
+      if (repairSource) this.store.jobs.recoverWriteRepairs();
       return result;
     };
     return target === null

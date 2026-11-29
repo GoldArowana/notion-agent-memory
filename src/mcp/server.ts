@@ -9,6 +9,7 @@ const kind = z.enum(KINDS);
 const modality = z.enum(MODALITIES);
 const title = z.string().trim().min(1);
 const tags = z.array(z.string().min(1));
+const dateBoundary = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 const block = z.union([
   z.strictObject({
     type: z.enum(TEXT_BLOCK_TYPES),
@@ -62,7 +63,7 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_status',
     {
       description:
-        'Show data sources, queue depths, graph and index counts, vault metrics and configured AI capabilities.',
+        'Show data sources, queue depths, graph, vault and embedding coverage, and configured AI capabilities.',
       inputSchema: z.strictObject({}),
       annotations: { readOnlyHint: true },
     },
@@ -153,12 +154,48 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     async ({ page_id, depth }) => response(service.getNeighbors(page_id, depth)),
   );
   server.registerTool(
+    'kb_index_embeddings',
+    {
+      description:
+        'Index missing or changed chunks in the active embedding space. Optionally restrict work to a page or data source.',
+      inputSchema: z.strictObject({
+        page_id: id.exactOptional(),
+        data_source_id: id.exactOptional(),
+      }),
+      annotations: { destructiveHint: false },
+    },
+    async (input) => response(await service.indexEmbeddings(input)),
+  );
+  server.registerTool(
+    'kb_find_similar_or_conflicts',
+    {
+      description:
+        'Review potential duplicates or conflicting notes for draft text or an existing page. Returns candidate evidence for human review.',
+      inputSchema: z.strictObject({
+        text: z.string().trim().min(1).exactOptional(),
+        page_id: id.exactOptional(),
+        data_source_id: id.exactOptional(),
+        scope: z.string().exactOptional(),
+        limit: z.number().int().min(1).max(30).exactOptional(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => response(await service.findSimilarOrConflicts(input)),
+  );
+  server.registerTool(
     'kb_search',
     {
       description:
-        'Search page text, captions, image OCR, PDF pages and audio/video transcript windows. Hits include their Notion source, chunk kind, and applicable page or time range.',
+        'Search pages, blocks and media with lexical, semantic or hybrid retrieval. Filter by source or edit date, and return exact citations with neighboring context.',
       inputSchema: z.strictObject({
         query: z.string().trim().min(1),
+        mode: z.enum(['lexical', 'semantic', 'hybrid']).exactOptional(),
+        data_source_id: id.exactOptional(),
+        date_range: z
+          .strictObject({ from: dateBoundary.exactOptional(), to: dateBoundary.exactOptional() })
+          .exactOptional(),
+        recency_boost: z.boolean().exactOptional(),
+        rerank: z.boolean().exactOptional(),
         scope: z.string().exactOptional(),
         kind: kind.exactOptional(),
         tags: tags.exactOptional(),
@@ -202,8 +239,14 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     server.registerTool(
       'kb_create_page',
       {
-        description: 'Create a native Notion page with human-readable properties and blocks.',
-        inputSchema: z.strictObject({ ...mutation, title, ...fields }),
+        description:
+          'Create a native Notion page. With dedup_check, return review candidates before creating a potentially duplicate page.',
+        inputSchema: z.strictObject({
+          ...mutation,
+          title,
+          ...fields,
+          dedup_check: z.boolean().exactOptional(),
+        }),
         annotations: { destructiveHint: false, idempotentHint: true },
       },
       async (input) => response(await service.createPage(input)),

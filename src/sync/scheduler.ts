@@ -2,16 +2,19 @@ import {
   runWithLease,
   type AnalysisCapabilities,
   type ClaimedJob,
+  type EmbeddingEnabled,
   type SyncJobs,
 } from '../storage/sync-jobs.js';
 import type { SyncEngine } from './sync-engine.js';
 
 interface SchedulerOptions {
   jobs: SyncJobs;
+  recoverWriteRepairs?: () => boolean;
   dataSources: () => readonly { data_source_id: string; last_full_reconcile_at: string | null }[];
   runJob: (job: ClaimedJob) => Promise<unknown>;
   intervalSeconds?: number;
   analysisCapabilities?: AnalysisCapabilities;
+  embeddingEnabled?: EmbeddingEnabled;
   onError?: (error: unknown) => void;
 }
 
@@ -20,7 +23,12 @@ export function runSyncJob(
   job: ClaimedJob,
   mirror?: (assetId: string, claim: ClaimedJob) => Promise<unknown>,
   analyze?: (blockId: string, claim: ClaimedJob) => Promise<unknown>,
+  embed?: (pageId: string, claim: ClaimedJob) => Promise<unknown>,
 ) {
+  if (job.job_type === 'embed_chunks') {
+    if (!embed) throw new Error('Embedding is not configured for this worker');
+    return embed(job.target_id, job);
+  }
   if (job.job_type === 'analyze_asset') {
     if (!analyze) throw new Error('AI perception is not configured for this worker');
     return analyze(job.target_id, job);
@@ -121,9 +129,15 @@ export class SyncScheduler {
     const { jobs } = this.options;
     try {
       const periodicDelay = this.enqueueSweeps(Date.now());
+      if (this.options.recoverWriteRepairs?.() === false)
+        this.report(new Error('Confirmed write cache repair will retry'));
       while (this.started && this.inflight.size < 3) {
         // Two slow media transfers or imports leave one lane for a page notification.
-        const job = jobs.claim(this.activeBulkJobs >= 2, this.options.analysisCapabilities);
+        const job = jobs.claim(
+          this.activeBulkJobs >= 2,
+          this.options.analysisCapabilities,
+          this.options.embeddingEnabled,
+        );
         if (!job) break;
         const bulk = job.job_type !== 'sync_page';
         if (bulk) this.activeBulkJobs++;
@@ -143,8 +157,11 @@ export class SyncScheduler {
         this.inflight.size < 3
           ? Math.min(
               5000,
-              jobs.nextDelayMs(this.activeBulkJobs >= 2, this.options.analysisCapabilities) ??
-                Infinity,
+              jobs.nextDelayMs(
+                this.activeBulkJobs >= 2,
+                this.options.analysisCapabilities,
+                this.options.embeddingEnabled,
+              ) ?? Infinity,
             )
           : Infinity;
       this.schedule(Math.min(periodicDelay, queueDelay));

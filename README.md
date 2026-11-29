@@ -1,6 +1,6 @@
 # Notion Agent Memory
 
-A local MCP server that turns one or more Notion data sources into a searchable knowledge base. Keep writing in ordinary Notion pages. An agent can search a Chinese or English phrase, open the exact matching block, and read the surrounding page with its media captions.
+Search and edit ordinary Notion pages through MCP. A result can point to a paragraph, a diagram, a PDF page, or a time range in a recording. Run the server locally over stdio or share one authenticated HTTP daemon across clients.
 
 ## Run the server
 
@@ -39,12 +39,12 @@ On Windows, paths such as `C:/work/notion-agent-memory/dist/index.js` work in th
 
 1. Call `kb_status` to see registered sources, their watermarks, job counts, pending media, and graph size.
 2. Call `kb_sync` with `{}` to build the initial index. Later calls overlap each watermark by 60 seconds and skip unchanged page trees. Use `{"mode":"tombstone_sweep"}` for an ID inventory or `{"page_id":"<uuid>"}` to force a fresh read of one page.
-3. Call `kb_search` with `{"query":"实验结果 latency"}`. Optionally supply `scope`, `kind`, `tags`, or `modality`. Each block result includes its section headings in `heading_path` and links directly to that block.
+3. Call `kb_search` with `{"query":"实验结果 latency"}`. Narrow the results with `scope`, `kind`, `tags`, `modality`, `data_source_id`, or an inclusive `date_range`. Each block result includes its section headings in `heading_path` and links directly to that block.
 4. Pass a result's `page_id` to `kb_get_page` for its metadata, Markdown, block outline, and media assets.
 
 Use `kb_get_neighbors` with a page ID and depth 1 or 2 to follow Notion relations and mentions across your sources. An inline mention includes the citing block, its excerpt and its link. To add another source, enable periodic polling, or receive signed updates, see the [sync and webhook guide](docs/NOTION.md#background-sync-and-webhooks).
 
-Search ranks word matches with SQLite FTS5 and BM25. `Intl.Segmenter` splits multilingual input into words. Multiple terms can match independently, and adjacent terms get a phrase boost. Image, audio, video, PDF and file blocks carry captions and hosting metadata.
+Search works immediately after sync using SQLite FTS5, multilingual word segmentation, and BM25. For semantic recall, configure an embedding endpoint, call `kb_index_embeddings`, then check `kb_status.embeddings` for indexed and eligible chunk counts. Hybrid search combines exact terms with semantic neighbors, boosts linked pages, and can rerank the leading 30 passages. Each result exposes its ranking signals and any degraded provider stages. [Retrieval and tool reference](docs/ARCHITECTURE.md) · [Cloud and local GPU settings](docs/PERCEPTION.md)
 
 To keep media after a Notion download URL expires, call `kb_mirror_assets` after syncing or enable a background worker. `kb_get_asset` returns the stored file's identity and a usable access URL. The default vault is local. S3, R2 and MinIO can store the same content-addressed objects. See the [media storage and ingest guide](docs/ASSETS.md).
 
@@ -53,6 +53,8 @@ To keep media after a Notion download URL expires, call `kb_mirror_assets` after
 To search inside media, configure a compatible vision or transcription endpoint and run `kb_analyze_assets`. Search results can point to a PDF page or a time range inside a recording. Use `kb_get_timeline_or_transcript` to read the surrounding material. Notion companion notes are opt-in. See [media analysis and retrieval](docs/PERCEPTION.md).
 
 ## Write a page
+
+To check a draft against existing work, call `kb_find_similar_or_conflicts` with `text` or `page_id`. Pass `dedup_check: true` to `kb_create_page` to pause creation when it finds candidates. Review the cited passages. The response includes `created: false` when the check stops the create.
 
 Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `kb_update_page`, `kb_append_blocks`, `kb_ingest_media`, and `kb_archive_page`. Supply the corresponding Notion connection capabilities. To create a page, generate a UUID for this logical operation and pass it to `kb_create_page`.
 
@@ -84,6 +86,10 @@ For a small addition, call `kb_append_blocks` with just the new fragment. The se
 
 Omit `target_block_id` to append at the page root. For updates, appends and archives, pass `expected_last_edited_time` or `expected_content_hash` from the page you read. Retry with the same UUID, inputs and SQLite ledger. Check the Notion page if a write is pending after a network interruption. Other editors can change a page between a version check and a remote write.
 
+## Share a daemon or capture from a phone
+
+Start with the private environment file used above. Set `KB_TRANSPORT=http` and a dedicated `KB_HTTP_AUTH_TOKEN`, then run the same Node entry point. Connect a Streamable HTTP client to `http://127.0.0.1:8787/mcp` with bearer authentication. Enable writes to submit Markdown, a source link, or media to `POST /api/v1/capture` with a stable operation UUID. With a signed Notion subscription the same listener also accepts change notifications. [Notion topology, HTTP deployment and capture example](docs/NOTION.md) · [Endpoint and storage reference](docs/ARCHITECTURE.md)
+
 ## Source layout
 
 ```text
@@ -91,13 +97,15 @@ src/
   config.ts                  Environment and cache settings
   domain/types.ts            Page, block, asset, and operation contracts
   assets/                    Streaming ingest, local and S3 vaults, mirroring
-  ai/                        Visual and speech providers, temporal windows and companion notes
+  ai/                        Visual, speech, embedding and reranking clients
+  search/                    Incremental vector index, exact cosine and hybrid ranking
   storage/                   Versioned SQLite schema, FTS5, word segmentation
   notion/                    Rich block AST, Markdown codec, reconciliation and Notion API
   service/knowledge-service.ts   Sync, retrieval, and idempotent mutations
   sync/                      Incremental sync, webhooks, and background jobs
   mcp/server.ts              Tool registration and input validation
-  index.ts                   Stdio entry point
+  transports/                HTTP MCP, capture, and admission checks
+  index.ts                   Stdio, HTTP daemon, and standalone worker entry point
 test/                        Storage, API, service, and MCP protocol tests
 ```
 

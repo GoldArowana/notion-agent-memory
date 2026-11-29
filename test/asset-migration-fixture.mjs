@@ -1,7 +1,9 @@
 import { migrateMirrorJobs } from '../dist/storage/sync-jobs.js';
 import { restoreV4SearchSchema } from './content-chunk-migration-fixture.mjs';
+import { restoreV5Schema } from './vector-migration-fixture.mjs';
 
 export function restoreV4PerceptionSchema(db) {
+  restoreV5Schema(db);
   restoreV4SearchSchema(db);
   db.exec(`DROP TRIGGER retire_deleted_analysis;
     DROP TABLE companion_appends; DROP TABLE companion_leases;

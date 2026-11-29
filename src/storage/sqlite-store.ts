@@ -1,8 +1,9 @@
 import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   normalizeId,
+  OperationConflictError,
   type Block,
   type PageSnapshot,
   type SearchInput,
@@ -16,10 +17,11 @@ import { transaction } from './transaction.js';
 import { KnowledgeGraph } from './knowledge-graph.js';
 import { AssetStore, type StoredAsset, type AssetAttachment } from './asset-store.js';
 import { SyncJobs } from './sync-jobs.js';
-import { matchExpression, matchedExcerpt, searchable, tokenize } from './segmenter.js';
+import { searchable } from './segmenter.js';
 import { ContentChunks } from './content-chunks.js';
 import { PerceptionStore } from './perception-store.js';
-import { formatTimeRange } from '../ai/segments.js';
+import { RetrievalStore } from './retrieval.js';
+import { VectorStore } from '../search/vector-store.js';
 
 export type DataSourceRole = 'sources' | 'notes' | 'entities' | 'general';
 export interface DataSourceRecord {
@@ -88,6 +90,8 @@ export class SqliteStore {
   readonly jobs: SyncJobs;
   readonly assets: AssetStore;
   readonly perception: PerceptionStore;
+  readonly retrieval: RetrievalStore;
+  readonly vectors: VectorStore;
   private readonly chunks: ContentChunks;
   private readonly statements = new Map<string, StatementSync>();
 
@@ -105,6 +109,8 @@ export class SqliteStore {
       this.jobs = new SyncJobs(this.db, Date.now, { mirrorExternalMedia });
       this.chunks = new ContentChunks(this.db);
       this.perception = new PerceptionStore(this.db);
+      this.retrieval = new RetrievalStore(this.db);
+      this.vectors = new VectorStore(this.db);
       this.assets = new AssetStore(this.db, this.jobs, mirrorExternalMedia, this.perception);
     } catch (error) {
       this.db.close();
@@ -237,8 +243,8 @@ export class SqliteStore {
     return new Map(rows.map((row) => [String(row.page_id), String(row.revision)]));
   }
 
-  upsertPage(page: PageSnapshot, listingHash?: string): number {
-    return transaction(this.db, () => this.storePage(page, listingHash));
+  upsertPage(page: PageSnapshot): number {
+    return transaction(this.db, () => this.storePage(page));
   }
 
   /** Commit only if no other writer published a newer page or tombstone during the HTTP read. */
@@ -259,7 +265,7 @@ export class SqliteStore {
         return {
           applied: true,
           archived: 0,
-          edges: this.storePage(snapshot, undefined, attachment),
+          edges: this.storePage(snapshot, attachment),
         };
       const archived = this.archive(pageId);
       if (!archived) {
@@ -278,11 +284,7 @@ export class SqliteStore {
     });
   }
 
-  private storePage(
-    page: PageSnapshot,
-    listingHash?: string,
-    attachment?: AssetAttachment,
-  ): number {
+  private storePage(page: PageSnapshot, attachment?: AssetAttachment): number {
     const source = page.source;
     const pageId = normalizeId(source.page_id);
     const sourceId = normalizeId(source.data_source_id);
@@ -310,7 +312,7 @@ export class SqliteStore {
       source.content_hash,
       source.synced_at,
       JSON.stringify(source.raw_properties),
-      page.listing_properties_hash ?? listingHash ?? propertiesHash(source.raw_properties),
+      page.listing_properties_hash ?? propertiesHash(source.raw_properties),
     );
     this.stmt('UPDATE sources SET sync_revision=sync_revision+1 WHERE page_id=?').run(pageId);
     this.chunks.text(pageId, null, '[]', source.title, {
@@ -399,10 +401,15 @@ export class SqliteStore {
           [block.plain_text, asset?.modality, asset?.transcript_or_ocr].filter(Boolean).join(' '),
         ),
       });
-      if (asset)
-        this.stmt(
+      if (asset) {
+        const changedPath = this.stmt(
           'UPDATE content_chunks SET heading_path=? WHERE block_id=? AND asset_id IS NOT NULL AND heading_path<>?',
-        ).run(path, id, path);
+        ).run(path, id, path).changes;
+        if (changedPath)
+          this.stmt(
+            'UPDATE search_chunks SET heading=? WHERE chunk_id IN (SELECT chunk_id FROM content_chunks WHERE block_id=? AND asset_id IS NOT NULL)',
+          ).run(searchable(paths.get(id)!.join(' ')), id);
+      }
     }
     if (source.status === 'archived')
       this.stmt('DELETE FROM content_chunks WHERE page_id=?').run(pageId);
@@ -549,82 +556,7 @@ export class SqliteStore {
   }
 
   search(input: SearchInput) {
-    const expression = matchExpression(input.query);
-    if (expression === null) return [];
-    const filters = [
-      "s.status='active'",
-      'd.enabled=1',
-      'chunks_fts MATCH ?',
-      `(u.asset_id IS NULL OR EXISTS(SELECT 1 FROM media_assets m JOIN blob_ai_extractions e USING(blob_sha256)
-        WHERE m.asset_id=u.asset_id AND m.ai_revision=e.revision))`,
-    ];
-    const values: SQLInputValue[] = [expression];
-    for (const [column, value] of [
-      ['scope', input.scope],
-      ['kind', input.kind],
-    ] as const) {
-      if (value !== undefined) {
-        filters.push('s.' + column + '=?');
-        values.push(value);
-      }
-    }
-    if (input.tags?.length) {
-      filters.push(
-        'NOT EXISTS (SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (SELECT 1 FROM json_each(s.tags_json) t WHERE t.value=wanted.value))',
-      );
-      values.push(JSON.stringify(input.tags));
-    }
-    if (input.modality !== undefined) {
-      filters.push(
-        'EXISTS (SELECT 1 FROM media_assets m WHERE m.page_id=c.page_id AND (c.block_id IS NULL OR m.block_id=c.block_id) AND m.modality=?)',
-      );
-      values.push(input.modality);
-    }
-    const rows = this.stmt(
-      `SELECT c.page_id, c.block_id, b.block_type, s.title,s.tags_json,s.kind,s.scope, s.content_hash,s.last_edited_time,
-      u.chunk_id,u.chunk_index,u.chunk_kind,u.content_hash AS chunk_content_hash,u.asset_id,
-      u.heading_path,u.start_ms,u.end_ms,u.speaker,u.page_number,u.content_text AS excerpt,
-      bm25(chunks_fts,0,0,6,3,1) AS rank
-      FROM chunks_fts JOIN search_chunks c ON c.rowid=chunks_fts.rowid
-      JOIN content_chunks u USING(chunk_id)
-      JOIN sources s ON s.page_id=c.page_id JOIN active_data_sources d ON d.data_source_id=s.data_source_id LEFT JOIN blocks b ON b.block_id=c.block_id
-      WHERE ${filters.join(' AND ')} ORDER BY rank,c.page_id,c.block_id,u.chunk_kind,u.chunk_index LIMIT ?`,
-    ).all(...values, Math.min(100, Math.max(1, input.limit ?? 20)));
-    const terms = tokenize(input.query);
-    return rows.map((row) => {
-      const pageId = String(row.page_id);
-      const blockId = row.block_id === null ? null : String(row.block_id);
-      const url =
-        'https://www.notion.so/' +
-        pageId.replaceAll('-', '') +
-        (blockId ? '#' + blockId.replaceAll('-', '') : '');
-      return {
-        page_id: pageId,
-        block_id: blockId,
-        block_type: row.block_type === null ? null : String(row.block_type),
-        content_hash: String(row.content_hash),
-        chunk_id: String(row.chunk_id),
-        chunk_index: Number(row.chunk_index),
-        chunk_kind: String(row.chunk_kind),
-        chunk_content_hash: String(row.chunk_content_hash),
-        asset_id: row.asset_id === null ? null : String(row.asset_id),
-        start_ms: row.start_ms === null ? null : Number(row.start_ms),
-        end_ms: row.end_ms === null ? null : Number(row.end_ms),
-        time_range:
-          row.start_ms === null ? null : formatTimeRange(Number(row.start_ms), Number(row.end_ms)),
-        page_number: row.page_number === null ? null : Number(row.page_number),
-        speaker: row.speaker === null ? null : String(row.speaker),
-        last_edited_time: String(row.last_edited_time),
-        title: String(row.title),
-        heading_path: JSON.parse(String(row.heading_path)) as string[],
-        kind: row.kind as Source['kind'],
-        scope: String(row.scope),
-        tags: JSON.parse(String(row.tags_json)) as string[],
-        excerpt: matchedExcerpt(String(row.excerpt), terms),
-        score: -Number(row.rank),
-        url,
-      };
-    });
+    return this.retrieval.lexical(input, Math.min(100, input.limit ?? 20));
   }
 
   claimOperation(
@@ -650,7 +582,7 @@ export class SqliteStore {
         operation.action !== action ||
         (action !== 'create' && operation.target_page_id !== page)
       )
-        throw new Error('operation_id already belongs to a different request.');
+        throw new OperationConflictError('operation_id already belongs to a different request.');
       return { fresh, operation };
     });
   }
@@ -668,15 +600,17 @@ export class SqliteStore {
     state: 'completed' | 'failed',
     result: unknown,
     targetPageId?: string,
+    repairSourceId?: string,
   ): void {
     const json = JSON.stringify(result);
     if (json === undefined) throw new Error('A write result must be serializable.');
     const changed = this.stmt(
-      `UPDATE write_operations SET state=?, result_json=?,
+      `UPDATE write_operations SET state=?, result_json=?, repair_source_id=?,
       target_page_id=coalesce(?,target_page_id), updated_at=? WHERE operation_id=? AND state='pending'`,
     ).run(
       state,
       json,
+      repairSourceId ? normalizeId(repairSourceId) : null,
       targetPageId ? normalizeId(targetPageId) : null,
       new Date().toISOString(),
       normalizeId(id),

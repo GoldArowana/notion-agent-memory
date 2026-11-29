@@ -14,6 +14,7 @@ import {
   JOB_LEASE_MS,
   migrateMirrorJobs,
   migrateAnalysisJobs,
+  migrateEmbeddingJobs,
   runWithLease,
 } from '../dist/storage/sync-jobs.js';
 
@@ -49,6 +50,167 @@ function setup(t) {
   };
   return { open, advance, path };
 }
+
+function embeddingFixture(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(SYNC_JOBS_SCHEMA_V3);
+  migrateMirrorJobs(db);
+  migrateAnalysisJobs(db);
+  db.exec(`CREATE TABLE content_chunks(chunk_id TEXT PRIMARY KEY,page_id TEXT,content_hash TEXT,content_text TEXT,heading_path TEXT);
+    CREATE TABLE sources(page_id TEXT PRIMARY KEY,data_source_id TEXT,status TEXT);
+    CREATE TEMP TABLE active_data_sources(data_source_id TEXT PRIMARY KEY);
+    CREATE TABLE sync_state(key TEXT PRIMARY KEY,value TEXT);
+    CREATE TABLE media_assets(block_id TEXT PRIMARY KEY);
+    CREATE TRIGGER retire_deleted_analysis AFTER DELETE ON media_assets BEGIN
+      UPDATE sync_jobs SET status='completed' WHERE job_type='analyze_asset' AND target_id=OLD.block_id AND status='queued'; END;`);
+  db.prepare("INSERT INTO sources VALUES(?,?,'active')").run(page, source);
+  db.prepare('INSERT INTO active_data_sources VALUES(?)').run(source);
+  let now = Date.now() + 3000;
+  const jobs = new SyncJobs(db, () => now);
+  const migrate = () => {
+    db.exec('BEGIN IMMEDIATE');
+    migrateEmbeddingJobs(db);
+    db.exec('COMMIT');
+  };
+  const enable = () =>
+    db.exec(
+      "INSERT INTO sync_state VALUES('embedding_profile','profile'),('embedding_generation','gen-1')",
+    );
+  const chunk = (id, text, pageId = page) =>
+    db.prepare('INSERT INTO content_chunks VALUES(?,?,?,?,NULL)').run(id, pageId, text, text);
+  return {
+    db,
+    jobs,
+    migrate,
+    enable,
+    chunk,
+    advance: (ms) => {
+      now += ms;
+    },
+  };
+}
+
+test('v6 migration preserves leases, receipts and media retirement; only new embedding inputs queue work', (t) => {
+  const { db, jobs, migrate, enable, chunk } = embeddingFixture(t);
+  const work = [{ job_type: 'sync_page', target_id: page, payload: { revision: 7 } }];
+  jobs.enqueueEvent('preserve', work);
+  const lease = jobs.claim();
+  assert.throws(() => jobs.enqueue({ job_type: 'embed_chunks', target_id: page }));
+  const before = db.prepare('SELECT * FROM sync_jobs').get();
+  migrate();
+  assert.deepEqual(db.prepare('SELECT * FROM sync_jobs').get(), before);
+  assert.equal(jobs.enqueueEvent('preserve', work), false);
+  assert.ok(jobs.complete(lease));
+  jobs.enqueueAnalysisInTransaction(page);
+  db.prepare('INSERT INTO media_assets VALUES(?)').run(page);
+  db.exec('DELETE FROM media_assets');
+  assert.deepEqual(jobs.counts(), { queued: 0, running: 0, dead_letter: 0 });
+  chunk('before-provider', 'existing');
+  enable();
+  chunk('blank', '\t\n\u3000');
+  assert.equal(jobs.counts().queued, 0);
+  jobs.requestEmbeddings([page]);
+  chunk('new', 'added');
+  assert.equal(jobs.counts().queued, 1);
+  assert.equal(jobs.claim(), null);
+  assert.equal(
+    jobs.claimEmbedding({}, () => false),
+    null,
+  );
+  assert.equal(jobs.claimEmbedding({ data_source_id: randomUUID() }), null);
+  const claim = jobs.claimEmbedding({ page_id: page, data_source_id: source });
+  assert.equal(claim.target_id, page);
+  const followup = () =>
+    db.prepare('SELECT needs_followup FROM sync_jobs WHERE job_id=?').get(claim.job_id)
+      .needs_followup;
+  db.exec("UPDATE content_chunks SET content_hash=content_hash,heading_path='renamed'");
+  jobs.requestEmbeddings([page]);
+  assert.equal(followup(), 0);
+  db.exec(
+    "UPDATE content_chunks SET content_text='edited',content_hash='edited' WHERE chunk_id='new'",
+  );
+  assert.equal(followup(), 1);
+  assert.ok(jobs.complete(claim));
+  const next = jobs.claimEmbedding();
+  assert.equal(next.job_id, claim.job_id);
+  assert.notEqual(next.lease_token, claim.lease_token);
+  assert.equal(jobs.complete(claim), false);
+  jobs.requestEmbeddings([page], true);
+  assert.equal(followup(), 1);
+  db.exec("DELETE FROM content_chunks WHERE chunk_id <> 'blank'");
+  assert.equal(followup(), 0);
+  assert.ok(jobs.complete(next));
+  assert.deepEqual(jobs.counts(), { queued: 0, running: 0, dead_letter: 0 });
+});
+
+test('embedding retries respect source scope, backoff and terminal failures until input changes or a user retries', (t) => {
+  const { db, jobs, migrate, enable, chunk, advance } = embeddingFixture(t);
+  migrate();
+  enable();
+  const hidden = randomUUID();
+  db.prepare("INSERT INTO sources VALUES(?,?,'active')").run(hidden, randomUUID());
+  chunk('hidden', 'private', hidden);
+  assert.equal(jobs.claimEmbedding({ page_id: hidden }), null);
+  assert.equal(jobs.nextDelayMs(false, undefined, true), null);
+  chunk('active', 'hello');
+  for (let i = 1; i <= 5; i++) {
+    const claim = jobs.claim(false, undefined, () => true);
+    assert.equal(claim.target_id, page);
+    assert.equal(claim.attempts, i);
+    assert.ok(jobs.fail(claim, Error('raw provider content')));
+    jobs.requestEmbeddings([page]);
+    assert.equal(jobs.claimEmbedding(), null);
+    advance(1000 * 2 ** (i - 1));
+  }
+  assert.deepEqual(jobs.counts(), { queued: 1, running: 0, dead_letter: 1 });
+  assert.equal(
+    db.prepare("SELECT last_error FROM sync_jobs WHERE status='dead_letter'").get().last_error,
+    'Chunk embedding failed',
+  );
+  jobs.requestEmbeddings([page], true);
+  const retry = jobs.claimEmbedding();
+  assert.equal(retry.attempts, 1);
+  assert.ok(jobs.complete(retry));
+  db.exec(
+    "UPDATE content_chunks SET content_hash='updated',content_text='updated' WHERE chunk_id='active'",
+  );
+  assert.equal(jobs.claimEmbedding().target_id, page);
+  assert.equal(
+    db.prepare('SELECT attempts FROM sync_jobs WHERE target_id=?').get(hidden).attempts,
+    0,
+  );
+});
+
+test('startup after a profile switch recovers prior dead letters and schedules a follow-up behind an old lease', (t) => {
+  const { db, jobs, migrate, enable, chunk, advance } = embeddingFixture(t);
+  migrate();
+  enable();
+  chunk('dead', 'text');
+  for (let i = 0; i < 5; i++) {
+    assert.ok(jobs.fail(jobs.claimEmbedding(), Error('old backend failed')));
+    advance(16000);
+  }
+  const other = randomUUID();
+  db.prepare("INSERT INTO sources VALUES(?,?,'active')").run(other, source);
+  chunk('leased', 'other', other);
+  const old = jobs.claimEmbedding();
+  // Activation committed in a previous process, whose seed pass never ran.
+  db.exec("UPDATE sync_state SET value='gen-2' WHERE key='embedding_generation'");
+  jobs.requestEmbeddings([page, other]);
+  const recovered = jobs.claimEmbedding();
+  assert.equal(recovered.target_id, page);
+  assert.equal(recovered.attempts, 1);
+  assert.deepEqual(recovered.payload, { generation: 'gen-2' });
+  assert.ok(jobs.complete(recovered));
+  assert.ok(jobs.complete(old));
+  const followup = jobs.claimEmbedding();
+  assert.equal(followup.target_id, other);
+  assert.deepEqual(followup.payload, { generation: 'gen-2' });
+  jobs.requestEmbeddings([other]);
+  assert.ok(jobs.complete(followup));
+  assert.equal(jobs.claimEmbedding(), null);
+});
 
 test('webhook event and fan-out commit together, replay is deduplicated after reopening', (t) => {
   const fixture = setup(t);

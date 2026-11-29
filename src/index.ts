@@ -3,6 +3,10 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { loadConfig } from './config.js';
+import { OpenAICompatibleEmbeddings } from './ai/embeddings.js';
+import { EmbeddingIndex } from './search/embedding-index.js';
+import { HybridSearch } from './search/hybrid-search.js';
+import { startHttpDaemon } from './transports/http-server.js';
 import { AnalysisService } from './ai/analysis-service.js';
 import { enrichNotionCompanion } from './ai/notion-enrichment.js';
 import { OpenAICompatibleProvider } from './ai/provider.js';
@@ -24,7 +28,7 @@ async function main() {
   const standalone = args.length === 1 && args[0] === '--sync-worker';
   if (args.length && !standalone) throw new Error('Usage: notion-memory-mcp [--sync-worker]');
   const config = loadConfig();
-  if (standalone && !config.webhookPort && !config.intervalSeconds)
+  if (standalone && config.transport === 'stdio' && !config.webhookPort && !config.intervalSeconds)
     throw new Error(
       '--sync-worker requires KB_WEBHOOK_PORT or KB_BACKGROUND_SYNC_INTERVAL_SECONDS',
     );
@@ -63,9 +67,20 @@ async function main() {
         }
       : {}),
   });
-  const service = new KnowledgeService(store, api, { ...config, assets, analysis });
+  const retrievalProvider = new OpenAICompatibleEmbeddings(config.embeddings);
+  const embeddings = new EmbeddingIndex(store, retrievalProvider);
+  const hybrid = new HybridSearch(store, retrievalProvider);
+  const service = new KnowledgeService(store, api, {
+    ...config,
+    assets,
+    analysis,
+    embeddings,
+    hybrid,
+  });
+  embeddings.prepare();
   const scheduler = new SyncScheduler({
     jobs: store.jobs,
+    recoverWriteRepairs: () => store.jobs.recoverWriteRepairs(),
     dataSources: () => store.dataSources(),
     runJob: (job) =>
       runSyncJob(
@@ -73,12 +88,15 @@ async function main() {
         job,
         (id, claim) => assets.mirrorJob(id, claim),
         (id, claim) => analysis.analyzeJob(id, claim),
+        (id, claim) => embeddings.embedJob(id, claim),
       ),
     analysisCapabilities: provider.capabilities,
+    embeddingEnabled: () => embeddings.isActive(),
     intervalSeconds: config.intervalSeconds,
     onError: report,
   });
   let http: Server | undefined;
+  let daemon: Awaited<ReturnType<typeof startHttpDaemon>> | undefined;
   let stdio: StdioServerHandle | undefined;
   let closing: Promise<void> | undefined;
   function close() {
@@ -88,7 +106,7 @@ async function main() {
             http!.close((err) => (err ? reject(err) : resolve())),
           )
         : undefined;
-      await Promise.all([listenerClosed, scheduler.stop(), stdio?.close()]);
+      await Promise.all([listenerClosed, daemon?.close(), scheduler.stop(), stdio?.close()]);
     })());
   }
   const shutdown = () => {
@@ -99,23 +117,32 @@ async function main() {
   };
 
   try {
-    if (config.webhookPort) {
-      const handler = createWebhookHandler({
-        jobs: store.jobs,
-        dataSourceIds: [config.dataSourceId, ...config.extraDataSourceIds],
-        sourceForPage: (id) => store.pageFingerprint(id)?.data_source_id ?? null,
-        onJobsQueued: () => scheduler.wake(),
-        ...(config.webhookSecret ? { secret: config.webhookSecret } : {}),
-        ...(config.verificationFile
-          ? { onVerificationToken: verificationTokenFile(config.verificationFile) }
-          : {}),
+    const webhook =
+      config.webhookSecret || config.verificationFile
+        ? createWebhookHandler({
+            jobs: store.jobs,
+            dataSourceIds: [config.dataSourceId, ...config.extraDataSourceIds],
+            sourceForPage: (id) => store.pageFingerprint(id)?.data_source_id ?? null,
+            onJobsQueued: () => scheduler.wake(),
+            ...(config.webhookSecret ? { secret: config.webhookSecret } : {}),
+            ...(config.verificationFile
+              ? { onVerificationToken: verificationTokenFile(config.verificationFile) }
+              : {}),
+          })
+        : undefined;
+    if (config.transport === 'http') {
+      daemon = await startHttpDaemon(config, {
+        mcpFactory: () => createMcpServer(service, config.enableWrites),
+        ...(config.enableWrites ? { capture: (input) => service.createPage(input) } : {}),
+        ...(webhook ? { webhook } : {}),
       });
-      http = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, handler);
+    } else if (config.webhookPort && webhook) {
+      http = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, webhook);
       http.listen(config.webhookPort, '127.0.0.1');
       await once(http, 'listening');
     }
-    if (config.webhookPort || config.intervalSeconds > 0) scheduler.start();
-    if (!standalone) {
+    if (daemon || http || config.intervalSeconds > 0) scheduler.start();
+    if (!daemon && !standalone) {
       stdio = serveStdio(() => createMcpServer(service, config.enableWrites));
       process.stdin.once('end', shutdown);
     }

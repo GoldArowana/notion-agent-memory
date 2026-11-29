@@ -13,10 +13,12 @@ import { fixtureEnv } from './subprocess-env.mjs';
 const dataSource = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
 const readTools = [
   'kb_analyze_assets',
+  'kb_find_similar_or_conflicts',
   'kb_get_asset',
   'kb_get_neighbors',
   'kb_get_page',
   'kb_get_timeline_or_transcript',
+  'kb_index_embeddings',
   'kb_mirror_assets',
   'kb_search',
   'kb_status',
@@ -88,7 +90,7 @@ function unpack(reply) {
   return JSON.parse(reply.result.content[0].text);
 }
 
-test('modern stdio discovery exposes nine tools in read-only mode and rejects a direct write', async (t) => {
+test('modern stdio discovery exposes eleven tools in read-only mode and rejects a direct write', async (t) => {
   const { rpc } = await launch(t, false);
   const _meta = {
     'io.modelcontextprotocol/protocolVersion': '2026-07-28',
@@ -103,6 +105,12 @@ test('modern stdio discovery exposes nine tools in read-only mode and rejects a 
   );
   const status = unpack(await rpc('tools/call', { _meta, name: 'kb_status', arguments: {} }));
   assert.equal(status.writes_enabled, false);
+  assert.deepEqual(status.embeddings, {
+    totalChunks: 0,
+    embeddedChunks: 0,
+    embeddingModel: null,
+    hybridSearchReady: false,
+  });
   assert.equal(status.ai_provider.status, 'unconfigured');
   assert.equal(status.auto_enrich_notion, false);
   assert.equal(status.data_source_id, dataSource);
@@ -121,7 +129,7 @@ test('modern stdio discovery exposes nine tools in read-only mode and rejects a 
   assert.ok(blocked.error || blocked.result?.isError);
 });
 
-test('legacy stdio client discovers fourteen tools and exercises page and graph operations against native Notion payloads', async (t) => {
+test('legacy stdio client discovers sixteen tools and exercises page and graph operations against native Notion payloads', async (t) => {
   const { rpc, send } = await launch(t, true);
   const init = await rpc('initialize', {
     protocolVersion: '2025-11-25',

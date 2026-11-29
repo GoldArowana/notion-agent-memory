@@ -84,7 +84,7 @@ test('versioned WAL cache reopens across independent connections and rejects a n
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
   if (process.platform !== 'win32') {
     assert.equal(statSync(dirname(path)).mode & 0o077, 0);
     assert.equal(statSync(path).mode & 0o077, 0);
@@ -475,7 +475,7 @@ test('schema 3 migration preserves old enrichment and noncanonical asset handles
   db.prepare('UPDATE media_assets SET asset_id=? WHERE block_id=?').run(id(672), two.block_id);
   db.exec('PRAGMA user_version=3');
   store = new SqliteStore(file);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
   assert.equal(store.assets.metrics().totalBlobs, 0);
   assert.equal(store.assets.get('legacy-figure').transcript_or_ocr, 'legacy OCR');
   assert.equal(store.assets.get('legacy-figure').blob_sha256, null);

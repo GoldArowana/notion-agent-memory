@@ -99,7 +99,7 @@ test('v1 cache gains searchable breadcrumbs in place without changing native met
   const rowids = () => db.prepare('SELECT rowid FROM search_chunks ORDER BY rowid').all();
   const original = rowids();
   store = new SqliteStore(file);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
   assert.deepEqual(store.dataSources()[0].watermark_page_ids, [id(1)]);
   assert.equal(store.dataSources()[0].watermark_iso, snapshot.source.last_edited_time);
   assert.deepEqual(rowids(), original);

@@ -71,6 +71,16 @@ test('PDF page hits keep native text excerpts, stable rowids and page edit guard
   );
   assert.ok(hit.url.endsWith('#' + block.id.replaceAll('-', '')));
   assert.match(hit.excerpt, /RareSpectrogramMarker/);
+  assert.equal(hit.context_before, result[0].text);
+  assert.equal(hit.context_after, null);
+  assert.match(
+    store.retrieval.hydrate([hit.chunk_id], { query: 'RareSpectrogramMarker' }, true)[0]
+      .rerank_text,
+    /Background sentence\..*RareSpectrogramMarker/s,
+  );
+  assert.ok(
+    store.retrieval.pageSamples(page.id).some((sample) => sample.includes('First-page checksum')),
+  );
   assert.deepEqual(hit.heading_path, ['Lab section']);
   assert.equal(hit.chunk_content_hash, createHash('sha256').update(result[1].text).digest('hex'));
   assert.equal(hit.content_hash, store.getPage(page.id).source.content_hash);
@@ -92,6 +102,7 @@ test('PDF page hits keep native text excerpts, stable rowids and page edit guard
     assert.deepEqual(store.search({ query: 'RareSpectrogramMarker' })[0].heading_path, [
       'Revised heading',
     ]);
+    assert.ok(store.search({ query: 'Revised' }).some((row) => row.chunk_id === hit.chunk_id));
     assert.deepEqual(identity(), old);
     publish([{ page_number: 1, text: 'Replacement marker.' }]);
     assert.deepEqual(store.search({ query: 'RareSpectrogramMarker' }), []);
