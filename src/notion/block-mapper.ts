@@ -37,6 +37,30 @@ function isModality(type: string): type is Modality {
   return modalities.has(type);
 }
 
+export function assetLocationIdentity(hosting: MediaAsset['hosting_type'], url: string): string {
+  return hosting === 'notion_hosted' ? url.split(/[?#]/, 1)[0]! : url;
+}
+
+/** Display metadata only. Vault storage keys never incorporate untrusted filenames. */
+function mediaFilename(name: unknown, url: string): string | null {
+  let label = string(name);
+  if (!label) {
+    if (!URL.canParse(url)) return null;
+    label = new URL(url).pathname.split('/').at(-1) ?? '';
+    try {
+      label = decodeURIComponent(label);
+    } catch {
+      // Retain the original URL segment when its percent escapes are malformed.
+    }
+  }
+  const basename = label
+    .split(/[/\\]/)
+    .at(-1)
+    ?.replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  return basename && basename !== '.' && basename !== '..' ? basename : null;
+}
+
 interface Column {
   name: string;
   type: string;
@@ -155,18 +179,20 @@ function readAsset(
 ): MediaAsset {
   const hosted = payload.type === 'file' || payload.type === 'file_upload';
   const file = record(hosted ? payload.file : payload.external);
+  const url = string(file.url);
   return {
     asset_id: blockId,
     block_id: blockId,
     page_id: pageId,
     modality: type,
     hosting_type: hosted ? 'notion_hosted' : 'external',
-    original_url: string(file.url),
+    filename: mediaFilename(payload.name, url),
+    original_url: url,
     url_expires_at: hosted ? string(file.expiry_time) || null : null,
     persistent_uri: null,
     sha256: null,
     transcript_or_ocr: null,
-    processing_status: 'pending',
+    processing_status: 'pending_mirror',
   };
 }
 
@@ -224,7 +250,7 @@ function stableContent(value: unknown): unknown {
       if (key === 'file' && obj.type === 'file') {
         const file = record(obj.file);
         const { expiry_time: _expiry, url, ...extra } = file;
-        const address = typeof url === 'string' ? url.split(/[?#]/, 1)[0] : url;
+        const address = typeof url === 'string' ? assetLocationIdentity('notion_hosted', url) : url;
         return [key, stableContent({ ...extra, url: address })];
       }
       return [key, stableContent(obj[key])];

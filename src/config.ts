@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { loadAssetConfig } from './assets/config.js';
 import { normalizeId } from './domain/types.js';
 
 const roles = ['sources', 'notes', 'entities', 'general'] as const;
@@ -49,6 +50,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   if (writes !== 'true' && writes !== 'false')
     throw new Error('KB_ENABLE_WRITES must be true or false');
   const configuredPath = env.KB_CACHE_PATH?.trim();
+  const cachePath = configuredPath
+    ? resolve(configuredPath)
+    : join(homedir(), '.notion-agent-memory', 'v2', 'knowledge.sqlite');
   const webhookPort = integerSetting('KB_WEBHOOK_PORT', env.KB_WEBHOOK_PORT, 1, 65535);
   const intervalSeconds =
     integerSetting(
@@ -68,9 +72,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     dataSourceId,
     ...extraSources(env.KB_EXTRA_DATA_SOURCE_IDS, dataSourceId),
     ...(env.NOTION_ROOT_ID?.trim() ? { rootId: readId('NOTION_ROOT_ID', env.NOTION_ROOT_ID) } : {}),
-    cachePath: configuredPath
-      ? resolve(configuredPath)
-      : join(homedir(), '.notion-agent-memory', 'v2', 'knowledge.sqlite'),
+    cachePath,
+    ...loadAssetConfig(env, cachePath),
     enableWrites: writes === 'true',
     intervalSeconds,
     ...(webhookPort ? { webhookPort } : {}),

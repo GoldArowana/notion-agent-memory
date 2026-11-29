@@ -4,7 +4,8 @@ import { headingPaths, type IndexBlock } from '../notion/block-index.js';
 import { propertiesHash } from '../notion/block-mapper.js';
 import { graphSchema, backfillKnowledgeEdges } from './knowledge-graph.js';
 import { transaction } from './transaction.js';
-import { SYNC_JOBS_SCHEMA } from './sync-jobs.js';
+import { migrateAssets } from './asset-schema.js';
+import { SYNC_JOBS_SCHEMA_V3, migrateMirrorJobs } from './sync-jobs.js';
 
 const migrations: (string | ((db: DatabaseSync) => void))[] = [
   `
@@ -110,7 +111,11 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [
     }
     db.exec(graphSchema);
     backfillKnowledgeEdges(db);
-    db.exec(SYNC_JOBS_SCHEMA);
+    db.exec(SYNC_JOBS_SCHEMA_V3);
+  },
+  (db) => {
+    migrateMirrorJobs(db);
+    migrateAssets(db);
   },
 ];
 

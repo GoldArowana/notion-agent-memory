@@ -2,6 +2,8 @@
 
 ## 2.0.0 (unreleased)
 
+- Mirror media to a local or S3-compatible content-addressed vault, recover expired Notion file URLs and ingest native media with searchable captions. Schema 4 preserves previous media processing results.
+
 - Support multi-source incremental sync, deletion inventories, signed Notion webhooks and durable background jobs. Follow relation or mention edges with `kb_get_neighbors`.
 
 - Edit rich Markdown in place, preserve referenced media and read-only blocks, and append to a selected section with `kb_append_blocks`. Block search results include their heading path.

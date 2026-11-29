@@ -44,11 +44,13 @@ On Windows, paths such as `C:/work/notion-agent-memory/dist/index.js` work in th
 
 Use `kb_get_neighbors` with a page ID and depth 1 or 2 to follow Notion relations and mentions across your sources. An inline mention includes the citing block, its excerpt and its link. To add another source, enable periodic polling, or receive signed updates, see the [sync and webhook guide](docs/NOTION.md#background-sync-and-webhooks).
 
-Search ranks word matches with SQLite FTS5 and BM25. `Intl.Segmenter` splits multilingual input into words. Multiple terms can match independently, and adjacent terms get a phrase boost. Image, audio, video, PDF, and file blocks carry captions and hosting metadata. The registry includes slots for persistent object URIs, checksums, OCR, and transcripts for a future processing stage.
+Search ranks word matches with SQLite FTS5 and BM25. `Intl.Segmenter` splits multilingual input into words. Multiple terms can match independently, and adjacent terms get a phrase boost. Image, audio, video, PDF and file blocks carry captions and hosting metadata.
+
+To keep media after a Notion download URL expires, call `kb_mirror_assets` after syncing or enable a background worker. `kb_get_asset` returns the stored file's identity and a usable access URL. The default vault is local. S3, R2 and MinIO can store the same content-addressed objects. See the [media storage and ingest guide](docs/ASSETS.md).
 
 ## Write a page
 
-Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `kb_update_page`, `kb_append_blocks`, and `kb_archive_page`. Supply the corresponding Notion connection capabilities. To create a page, generate a UUID for this logical operation and pass it to `kb_create_page`.
+Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `kb_update_page`, `kb_append_blocks`, `kb_ingest_media`, and `kb_archive_page`. Supply the corresponding Notion connection capabilities. To create a page, generate a UUID for this logical operation and pass it to `kb_create_page`.
 
 ```json
 {
@@ -84,6 +86,7 @@ Omit `target_block_id` to append at the page root. For updates, appends and arch
 src/
   config.ts                  Environment and cache settings
   domain/types.ts            Page, block, asset, and operation contracts
+  assets/                    Streaming ingest, local and S3 vaults, mirroring
   storage/                   Versioned SQLite schema, FTS5, word segmentation
   notion/                    Rich block AST, Markdown codec, reconciliation and Notion API
   service/knowledge-service.ts   Sync, retrieval, and idempotent mutations

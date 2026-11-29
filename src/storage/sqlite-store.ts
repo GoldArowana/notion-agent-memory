@@ -4,7 +4,6 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlit
 import {
   normalizeId,
   type Block,
-  type MediaAsset,
   type PageSnapshot,
   type SearchInput,
   type Source,
@@ -15,6 +14,7 @@ import { ensureSourceScope } from './source-scope.js';
 import { initialize } from './schema.js';
 import { transaction } from './transaction.js';
 import { KnowledgeGraph } from './knowledge-graph.js';
+import { AssetStore, type StoredAsset, type AssetAttachment } from './asset-store.js';
 import { SyncJobs } from './sync-jobs.js';
 import { matchExpression, searchable } from './segmenter.js';
 
@@ -79,53 +79,14 @@ const saveBlock = upsertSql('blocks', [
   'rich_metadata_json',
   'last_edited_time',
 ]);
-const saveMedia = upsertSql('media_assets', [
-  'asset_id',
-  'block_id',
-  'page_id',
-  'modality',
-  'hosting_type',
-  'original_url',
-  'url_expires_at',
-  'persistent_uri',
-  'sha256',
-  'transcript_or_ocr',
-  'processing_status',
-]);
-
-// Signatures rotate independently of the underlying Notion-hosted file.
-function assetIdentity(asset: MediaAsset): string {
-  if (asset.hosting_type === 'notion_hosted') return asset.original_url.split(/[?#]/, 1)[0]!;
-  return asset.original_url;
-}
-
-function mergeProcessing(asset: MediaAsset, old: MediaAsset | undefined): MediaAsset {
-  if (
-    !old ||
-    old.block_id !== asset.block_id ||
-    old.modality !== asset.modality ||
-    (old.sha256 && asset.sha256
-      ? old.sha256 !== asset.sha256
-      : old.hosting_type !== asset.hosting_type || assetIdentity(old) !== assetIdentity(asset))
-  )
-    return asset;
-  return {
-    ...asset,
-    persistent_uri: asset.persistent_uri ?? old.persistent_uri,
-    sha256: asset.sha256 ?? old.sha256,
-    transcript_or_ocr: asset.transcript_or_ocr ?? old.transcript_or_ocr,
-    processing_status:
-      asset.processing_status === 'pending' ? old.processing_status : asset.processing_status,
-  };
-}
-
 export class SqliteStore {
   private readonly db: DatabaseSync;
   readonly graph: KnowledgeGraph;
   readonly jobs: SyncJobs;
+  readonly assets: AssetStore;
   private readonly statements = new Map<string, StatementSync>();
 
-  constructor(path: string) {
+  constructor(path: string, options: { mirrorExternalMedia?: boolean } = {}) {
     if (path !== ':memory:') {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       closeSync(openSync(path, 'a', 0o600));
@@ -135,7 +96,9 @@ export class SqliteStore {
       initialize(this.db);
       ensureSourceScope(this.db);
       this.graph = new KnowledgeGraph(this.db);
-      this.jobs = new SyncJobs(this.db);
+      const mirrorExternalMedia = options.mirrorExternalMedia ?? true;
+      this.jobs = new SyncJobs(this.db, Date.now, { mirrorExternalMedia });
+      this.assets = new AssetStore(this.db, this.jobs, mirrorExternalMedia);
     } catch (error) {
       this.db.close();
       throw error;
@@ -205,6 +168,7 @@ export class SqliteStore {
         ON CONFLICT(data_source_id) DO UPDATE SET role=excluded.role,enabled=1
         WHERE enabled=0 OR role<>excluded.role`);
       for (const [id, role] of selected) register.run(id, role);
+      this.assets.configurePolicy();
     });
   }
 
@@ -275,6 +239,7 @@ export class SqliteStore {
     id: string,
     expectedRevision: string | null,
     snapshot: PageSnapshot | null,
+    attachment?: AssetAttachment,
   ): { applied: boolean; archived: number; edges: number } {
     const pageId = normalizeId(id);
     if (snapshot && normalizeId(snapshot.source.page_id) !== pageId)
@@ -283,7 +248,12 @@ export class SqliteStore {
       if (this.pageRevision(pageId) !== expectedRevision) {
         return { applied: false, archived: 0, edges: 0 };
       }
-      if (snapshot) return { applied: true, archived: 0, edges: this.storePage(snapshot) };
+      if (snapshot)
+        return {
+          applied: true,
+          archived: 0,
+          edges: this.storePage(snapshot, undefined, attachment),
+        };
       const archived = this.archive(pageId);
       if (!archived) {
         // A second 404 also advances the fence while an older restoration request is in flight.
@@ -301,11 +271,16 @@ export class SqliteStore {
     });
   }
 
-  private storePage(page: PageSnapshot, listingHash?: string): number {
+  private storePage(
+    page: PageSnapshot,
+    listingHash?: string,
+    attachment?: AssetAttachment,
+  ): number {
     const source = page.source;
     const pageId = normalizeId(source.page_id);
     const sourceId = normalizeId(source.data_source_id);
     const paths = headingPaths(page.blocks);
+    const restored = this.pageFingerprint(pageId)?.status === 'archived';
     // Standalone imports can initialize an empty cache from their first page.
     if (this.getState('data_source_id') === null) {
       this.setState('data_source_id', sourceId);
@@ -342,7 +317,7 @@ export class SqliteStore {
       `SELECT m.* FROM media_assets m JOIN sources USING(page_id)
       JOIN active_data_sources USING(data_source_id) WHERE m.page_id<>?
       AND m.block_id IN(SELECT value FROM json_each(?))`,
-    ).all(pageId, incomingIds) as unknown as MediaAsset[];
+    ).all(pageId, incomingIds) as unknown as StoredAsset[];
     for (const block of page.blocks) {
       const id = normalizeId(block.block_id);
       if (normalizeId(block.page_id) !== pageId) throw new Error('Block belongs to another page.');
@@ -369,40 +344,37 @@ export class SqliteStore {
     }
     const previousMedia = this.getMedia(pageId);
     const oldAssets = new Map(
-      [...movedMedia, ...previousMedia].map((asset) => [asset.asset_id, asset]),
+      [...movedMedia, ...previousMedia].map((asset) => [asset.block_id, asset]),
     );
     const mediaText = new Map<string, string[]>();
     const assetIds = new Set<string>();
+    const mediaBlocks = new Set<string>();
     for (const item of page.media_assets) {
       const blockId = normalizeId(item.block_id);
-      if (
-        normalizeId(item.page_id) !== pageId ||
-        !paths.has(blockId) ||
-        assetIds.has(item.asset_id)
-      )
+      if (normalizeId(item.page_id) !== pageId || !paths.has(blockId) || mediaBlocks.has(blockId))
         throw new Error('Invalid or duplicate media in page snapshot.');
-      assetIds.add(item.asset_id);
-      const asset = mergeProcessing(item, oldAssets.get(item.asset_id));
-      this.stmt(saveMedia).run(
-        asset.asset_id,
-        blockId,
-        pageId,
-        asset.modality,
-        asset.hosting_type,
-        asset.original_url,
-        asset.url_expires_at,
-        asset.persistent_uri,
-        asset.sha256,
-        asset.transcript_or_ocr,
-        asset.processing_status,
+      mediaBlocks.add(blockId);
+      const asset = this.assets.saveBinding(
+        item,
+        oldAssets.get(blockId),
+        source.status === 'active',
+        attachment?.block_id === blockId ? attachment : undefined,
+        restored,
       );
+      if (assetIds.has(asset.asset_id))
+        throw new Error('Duplicate media asset ID in page snapshot');
+      assetIds.add(asset.asset_id);
       const terms = mediaText.get(blockId) ?? [];
       terms.push(asset.modality, asset.transcript_or_ocr ?? '');
       mediaText.set(blockId, terms);
     }
+    if (attachment && !mediaBlocks.has(attachment.block_id))
+      throw new Error('Attached media block is missing from the page snapshot');
     for (const asset of previousMedia) {
-      if (!assetIds.has(asset.asset_id))
+      if (!assetIds.has(asset.asset_id)) {
         this.stmt('DELETE FROM media_assets WHERE asset_id=?').run(asset.asset_id);
+        this.assets.retireBlock(asset.block_id);
+      }
     }
     for (const { block_id } of this.stmt('SELECT block_id FROM blocks WHERE page_id=?').all(
       pageId,
@@ -423,10 +395,10 @@ export class SqliteStore {
     return this.graph.replacePage(pageId, source.raw_properties, page.blocks);
   }
 
-  private getMedia(id: string): MediaAsset[] {
+  private getMedia(id: string): StoredAsset[] {
     return this.stmt('SELECT * FROM media_assets WHERE page_id=? ORDER BY block_id,asset_id').all(
       id,
-    ) as unknown as MediaAsset[];
+    ) as unknown as StoredAsset[];
   }
 
   getPage(id: string): PageSnapshot | null {
@@ -480,7 +452,7 @@ export class SqliteStore {
       (SELECT count(*) FROM sources JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS sources,
       (SELECT count(*) FROM blocks JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS blocks,
       (SELECT count(*) FROM media_assets JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active') AS media_assets,
-      (SELECT count(*) FROM media_assets JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active' AND processing_status='pending') AS pending_media`,
+      (SELECT count(*) FROM media_assets JOIN sources USING(page_id) JOIN active_data_sources USING(data_source_id) WHERE enabled=1 AND status='active' AND processing_status='pending_mirror' AND mirror_eligible=1) AS pending_media`,
     ).get()!;
     return {
       sources: Number(row.sources),
@@ -501,7 +473,10 @@ export class SqliteStore {
       revision ?? null,
       revision ?? null,
     ).changes;
-    if (changed) this.stmt('DELETE FROM search_chunks WHERE page_id=?').run(id);
+    if (changed) {
+      this.stmt('DELETE FROM search_chunks WHERE page_id=?').run(id);
+      this.assets.archivePage(id);
+    }
     return Number(changed);
   }
 

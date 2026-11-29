@@ -3,10 +3,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { normalizeId } from '../domain/types.js';
 import { transaction } from './transaction.js';
 
-export const SYNC_JOBS_SCHEMA = `
-  CREATE TABLE sync_jobs (
+function tableSchema(name: 'sync_jobs' | 'sync_jobs_v4', mirrors: boolean): string {
+  return `CREATE TABLE ${name} (
     job_id TEXT PRIMARY KEY,
-    job_type TEXT NOT NULL CHECK(job_type IN ('sync_page','incremental_sweep','tombstone_reconcile')),
+    job_type TEXT NOT NULL CHECK(job_type IN ('sync_page','incremental_sweep','tombstone_reconcile'${mirrors ? ",'mirror_asset'" : ''})),
     target_id TEXT NOT NULL, priority INTEGER NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','dead_letter')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 5),
@@ -15,20 +15,39 @@ export const SYNC_JOBS_SCHEMA = `
     lease_token TEXT, lease_expires_at TEXT, needs_followup INTEGER NOT NULL DEFAULT 0,
     CHECK ((status='running') = (lease_token IS NOT NULL)),
     CHECK ((status='running') = (lease_expires_at IS NOT NULL))
-  ) STRICT;
+  ) STRICT;`;
+}
+
+const indexes = `
   CREATE UNIQUE INDEX sync_jobs_active_target ON sync_jobs(job_type,target_id) WHERE status IN ('queued','running');
   CREATE INDEX sync_jobs_schedule ON sync_jobs(next_run_at) WHERE status='queued';
   CREATE INDEX sync_jobs_claim_order ON sync_jobs(priority DESC,next_run_at,created_at,job_id) WHERE status='queued';
   CREATE INDEX sync_jobs_counts ON sync_jobs(status) WHERE status IN ('queued','running','dead_letter');
   CREATE INDEX sync_jobs_expiry ON sync_jobs(lease_expires_at) WHERE status='running';
-  CREATE TABLE sync_webhook_events (event_id TEXT PRIMARY KEY, received_at TEXT NOT NULL) STRICT;
 `;
+const inbox =
+  'CREATE TABLE sync_webhook_events (event_id TEXT PRIMARY KEY, received_at TEXT NOT NULL) STRICT;';
+export const SYNC_JOBS_SCHEMA_V3 = tableSchema('sync_jobs', false) + indexes + inbox;
+export const SYNC_JOBS_SCHEMA = tableSchema('sync_jobs', true) + indexes + inbox;
+
+/** SQLite cannot amend a CHECK in place. The old and new job layouts have identical columns. */
+export function migrateMirrorJobs(db: DatabaseSync): void {
+  db.exec(tableSchema('sync_jobs_v4', true));
+  db.exec(`INSERT INTO sync_jobs_v4 SELECT * FROM sync_jobs;
+    DROP TABLE sync_jobs; ALTER TABLE sync_jobs_v4 RENAME TO sync_jobs;`);
+  db.exec(indexes);
+}
 
 export const JOB_LEASE_MS = 60_000;
 const MAX_ATTEMPTS = 5;
+const mirrorPending = "s.status='active' AND a.mirror_eligible=1 AND a.blob_sha256 IS NULL";
+const eligibleMirrorBlocks = `SELECT a.block_id FROM media_assets a JOIN sources s USING(page_id)
+  JOIN active_data_sources d USING(data_source_id) WHERE ${mirrorPending}`;
+// Recovery operates on global job state. Another connection may still be authorized to run a job.
+const unfinishedMirror = `SELECT 1 FROM media_assets a JOIN sources s USING(page_id) WHERE ${mirrorPending}`;
 
 export interface JobInput {
-  job_type: 'sync_page' | 'incremental_sweep' | 'tombstone_reconcile';
+  job_type: 'sync_page' | 'incremental_sweep' | 'tombstone_reconcile' | 'mirror_asset';
   target_id: string;
   priority?: number;
   payload?: Record<string, unknown>;
@@ -61,12 +80,35 @@ export class SyncJobs {
   constructor(
     private readonly db: DatabaseSync,
     private readonly now: () => number = Date.now,
+    private readonly assetScope?: { mirrorExternalMedia: boolean },
   ) {
     this.recoverExpired();
   }
 
   enqueue(input: JobInput): string {
     return transaction(this.db, () => this.upsert(input, iso(this.now()), false));
+  }
+
+  /** Called within the page snapshot transaction. A changed binding needs a new pass even if leased. */
+  enqueueMirrorInTransaction(blockId: string, changed = false): string {
+    return this.upsert({ job_type: 'mirror_asset', target_id: blockId }, iso(this.now()), changed);
+  }
+
+  /** A targeted manual retry may bypass its backoff, but never displaces the active worker. */
+  requestMirror(blockId: string): string | null {
+    const target = normalizeId(blockId);
+    return transaction(this.db, () => {
+      if (
+        this.assetScope &&
+        !this.db.prepare(this.eligibleAssetQuery() + ' AND a.block_id=?').get(target)
+      )
+        return null;
+      const id = this.enqueueMirrorInTransaction(target);
+      this.db
+        .prepare("UPDATE sync_jobs SET next_run_at=? WHERE job_id=? AND status='queued'")
+        .run(iso(this.now()), id);
+      return id;
+    });
   }
 
   /** One receipt covers the whole fan-out. Invalid jobs roll back both it and its siblings. */
@@ -116,6 +158,37 @@ export class SyncJobs {
 
   /** Allocate a new lease token and count an attempt in the same transaction as the claim. */
   claim(onlyPages = false): ClaimedJob | null {
+    return this.claimMatching(onlyPages ? "AND job_type='sync_page'" : this.assetEligibility());
+  }
+
+  claimMirror(blockId?: string, pageId?: string, dueByMs?: number): ClaimedJob | null {
+    const conditions = ["AND job_type='mirror_asset'", this.assetEligibility()];
+    const ids: string[] = [];
+    if (blockId !== undefined) {
+      conditions.push('AND target_id=?');
+      ids.push(normalizeId(blockId));
+    }
+    if (pageId !== undefined) {
+      conditions.push('AND target_id IN (SELECT block_id FROM media_assets WHERE page_id=?)');
+      ids.push(normalizeId(pageId));
+    }
+    return this.claimMatching(conditions.join(' '), ids, dueByMs);
+  }
+
+  private assetEligibility(): string {
+    return this.assetScope
+      ? `AND (job_type<>'mirror_asset' OR EXISTS (${this.eligibleAssetQuery()} AND a.block_id=sync_jobs.target_id))`
+      : '';
+  }
+
+  private eligibleAssetQuery(): string {
+    return (
+      eligibleMirrorBlocks +
+      (this.assetScope?.mirrorExternalMedia === false ? " AND a.hosting_type='notion_hosted'" : '')
+    );
+  }
+
+  private claimMatching(filter: string, ids: string[] = [], dueByMs = Infinity): ClaimedJob | null {
     return transaction(this.db, () => {
       const now = this.now();
       const time = iso(now);
@@ -125,12 +198,18 @@ export class SyncJobs {
           `
         UPDATE sync_jobs SET status='running', attempts=attempts+1, updated_at=?,
           lease_token=?, lease_expires_at=? WHERE job_id=(
-            SELECT job_id FROM sync_jobs WHERE status='queued' AND next_run_at<=? ${onlyPages ? "AND job_type='sync_page'" : ''}
+            SELECT job_id FROM sync_jobs WHERE status='queued' AND next_run_at<=? ${filter}
             ORDER BY priority DESC, next_run_at, created_at, job_id LIMIT 1)
         RETURNING job_id,job_type,target_id,priority,payload_json,attempts,lease_token
       `,
         )
-        .get(time, randomUUID(), iso(now + JOB_LEASE_MS), time) as unknown as JobRow | undefined;
+        .get(
+          time,
+          randomUUID(),
+          iso(now + JOB_LEASE_MS),
+          iso(Math.min(dueByMs, now)),
+          ...ids,
+        ) as unknown as JobRow | undefined;
       if (!row) return null;
       const { job_id, job_type, target_id, priority, attempts, lease_token } = row;
       return {
@@ -160,11 +239,14 @@ export class SyncJobs {
   complete(job: Lease): boolean {
     const time = iso(this.now());
     // A newer notification may have arrived after the worker fetched the remote state.
+    const followup = this.assetScope
+      ? `needs_followup AND (job_type<>'mirror_asset' OR EXISTS (${unfinishedMirror} AND a.block_id=sync_jobs.target_id))`
+      : 'needs_followup';
     return (
       this.db
         .prepare(
-          `UPDATE sync_jobs SET status=CASE WHEN needs_followup THEN 'queued' ELSE 'completed' END,
-      attempts=CASE WHEN needs_followup THEN 0 ELSE attempts END, needs_followup=0,
+          `UPDATE sync_jobs SET status=CASE WHEN ${followup} THEN 'queued' ELSE 'completed' END,
+      attempts=CASE WHEN ${followup} THEN 0 ELSE attempts END, needs_followup=0,
       lease_token=NULL, lease_expires_at=NULL, next_run_at=?, updated_at=?, last_error=NULL
       WHERE job_id=? AND lease_token=? AND status='running' AND lease_expires_at>?`,
         )
@@ -188,12 +270,33 @@ export class SyncJobs {
           : typeof error === 'string'
             ? error
             : 'Sync job failed';
-      this.retry(row, now, message.slice(0, 512));
+      // Download and SDK errors can contain signed query strings, local paths and headers.
+      // The binding stores a safe diagnostic; the shared queue never persists the raw transport error.
+      this.retry(
+        row,
+        now,
+        row.job_type === 'mirror_asset' ? 'Asset mirror failed' : message.slice(0, 512),
+      );
       return true;
     });
   }
 
   private retry(row: JobRow, now: number, error: string): void {
+    // A worker can commit the blob binding and crash before acknowledging its lease.
+    // An already bound or removed attachment has no transfer left to retry.
+    if (
+      this.assetScope &&
+      row.job_type === 'mirror_asset' &&
+      !this.db.prepare(unfinishedMirror + ' AND a.block_id=?').get(row.target_id)
+    ) {
+      this.db
+        .prepare(
+          `UPDATE sync_jobs SET status='completed', needs_followup=0,
+        lease_token=NULL, lease_expires_at=NULL, last_error=NULL, updated_at=? WHERE job_id=?`,
+        )
+        .run(iso(now), row.job_id);
+      return;
+    }
     const exhausted = row.attempts >= MAX_ATTEMPTS;
     const next = exhausted ? now : now + 1000 * 2 ** (row.attempts - 1);
     this.db
@@ -233,7 +336,7 @@ export class SyncJobs {
     const row = this.db
       .prepare(
         `SELECT min(due) AS due FROM (
-      SELECT min(next_run_at) AS due FROM sync_jobs WHERE status='queued' ${onlyPages ? "AND job_type='sync_page'" : ''}
+      SELECT min(next_run_at) AS due FROM sync_jobs WHERE status='queued' ${onlyPages ? "AND job_type='sync_page'" : this.assetEligibility()}
       UNION ALL SELECT min(lease_expires_at) FROM sync_jobs WHERE status='running'
     )`,
       )
@@ -252,5 +355,37 @@ export class SyncJobs {
       totals[row.status as keyof typeof totals] = Number(row.total);
     }
     return totals;
+  }
+}
+
+/** Keep long transfers leased, and settle once for either an MCP caller or a background worker. */
+export async function runWithLease<T>(
+  jobs: SyncJobs,
+  job: ClaimedJob,
+  run: () => Promise<T>,
+  onLeaseError?: (error: unknown) => void,
+): Promise<T> {
+  const heartbeat = setInterval(
+    () => {
+      try {
+        if (!jobs.renew(job)) clearInterval(heartbeat);
+      } catch (error) {
+        onLeaseError?.(error);
+      }
+    },
+    Math.floor(JOB_LEASE_MS / 3),
+  );
+  try {
+    let result: T;
+    try {
+      result = await run();
+    } catch (error) {
+      if (!jobs.fail(job, error)) throw new Error('Sync job lease expired');
+      throw error;
+    }
+    if (!jobs.complete(job)) throw new Error('Sync job lease expired');
+    return result;
+  } finally {
+    clearInterval(heartbeat);
   }
 }

@@ -1,10 +1,17 @@
-import { canonicalHash, DefinitiveWriteError, normalizeId } from '../domain/types.js';
+import { fileURLToPath } from 'node:url';
+import {
+  canonicalHash,
+  DefinitiveWriteError,
+  normalizeId,
+  NOTION_ID_PATTERN,
+} from '../domain/types.js';
 import type {
   AppendBlocksInput,
   ArchiveInput,
   CreateInput,
   PageFields,
   PageSnapshot,
+  Preconditions,
   SearchInput,
   UpdateInput,
 } from '../domain/types.js';
@@ -14,6 +21,10 @@ import { isPageUnavailable } from '../notion/api-client.js';
 import type { ReconcileStats } from '../notion/block-reconciler.js';
 import type { DataSourceRole, SqliteStore } from '../storage/sqlite-store.js';
 import { SyncEngine, type SyncApi, type SyncInput } from '../sync/sync-engine.js';
+
+import type { AssetMirrorService } from '../assets/mirror-service.js';
+import { ingestMedia, type IngestMediaInput, type NativeMedia } from './media-ingestion.js';
+import { replayResult } from './write-receipt.js';
 
 export interface KnowledgeApi extends SyncApi {
   createPage(fields: PageFields & { title: string }): Promise<{ id: string }>;
@@ -27,6 +38,7 @@ export interface KnowledgeApi extends SyncApi {
     markdown: string,
     position?: 'end' | { after: string },
   ): Promise<ReconcileStats>;
+  appendMedia?(parentId: string, media: NativeMedia, afterBlockId?: string): Promise<string>;
   archivePage(id: string): Promise<{ id: string }>;
 }
 
@@ -36,6 +48,7 @@ interface ServiceOptions {
   extraDataSourceRoles?: Readonly<Record<string, DataSourceRole>>;
   rootId?: string;
   enableWrites: boolean;
+  assets?: AssetMirrorService;
 }
 
 type Action = 'create' | 'update' | 'append' | 'archive';
@@ -51,6 +64,7 @@ function hasExpiredMedia(page: PageSnapshot): boolean {
     page.source.status === 'active' &&
     page.media_assets.some(
       (asset) =>
+        !asset.blob_sha256 &&
         asset.hosting_type === 'notion_hosted' &&
         asset.url_expires_at !== null &&
         Date.parse(asset.url_expires_at) <= Date.now(),
@@ -187,6 +201,7 @@ export class KnowledgeService {
       data_sources: dataSources,
       sync_jobs: this.store.jobs.counts(),
       knowledge_edges: this.store.graph.count(),
+      vault: this.store.assets.metrics(),
     };
   }
 
@@ -208,8 +223,75 @@ export class KnowledgeService {
     return page;
   }
 
-  sync(input: SyncInput = {}) {
-    return this.syncEngine.sync(input);
+  async sync(input: SyncInput = {}) {
+    const result = await this.syncEngine.sync(input);
+    return { ...result, vault: this.store.assets.metrics() };
+  }
+
+  private assetMirror(): AssetMirrorService {
+    if (!this.options.assets) throw new Error('Asset vault is not configured');
+    return this.options.assets;
+  }
+
+  async getAsset(input: { asset_id?: string; block_id?: string }) {
+    if (!!input.asset_id === !!input.block_id) throw new Error('Provide one asset_id or block_id');
+    const item =
+      input.asset_id !== undefined
+        ? (this.store.assets.getById(input.asset_id) ??
+          (NOTION_ID_PATTERN.test(input.asset_id)
+            ? this.store.assets.getLocal(input.asset_id)
+            : null))
+        : this.store.assets.getByBlock(input.block_id!);
+    if (!item) throw new Error('Asset does not exist in the active data sources');
+    const blob = item.blob_sha256 ? this.store.assets.getBlob(item.blob_sha256) : null;
+    const accessUrl = blob ? this.assetMirror().accessUri(blob) : null;
+    const notionUrl =
+      'https://www.notion.so/' +
+      item.page_id.replaceAll('-', '') +
+      (item.block_id === null ? '' : '#' + item.block_id.replaceAll('-', ''));
+    return {
+      ...item,
+      sha256: blob?.sha256 ?? ('sha256' in item ? item.sha256 : null),
+      byte_size: blob?.byte_size ?? item.byte_size,
+      mime_type: blob?.mime_type ?? item.mime_type,
+      processing_status: 'processing_status' in item ? item.processing_status : 'mirrored',
+      storage_backend: blob?.storage_backend ?? null,
+      storage_key: blob?.storage_key ?? null,
+      access_url: accessUrl,
+      local_path:
+        accessUrl && blob?.storage_backend === 'local_fs' ? fileURLToPath(accessUrl) : null,
+      notion_url: notionUrl,
+    };
+  }
+
+  mirrorAssets(input: { asset_id?: string; page_id?: string } = {}) {
+    return this.assetMirror().mirrorAssets(input);
+  }
+
+  async ingestMedia(input: IngestMediaInput) {
+    if (!this.options.enableWrites) throw new Error('Writes are disabled');
+    const id = normalizeId(input.page_id);
+    return this.syncEngine.withPage(id, () =>
+      ingestMedia(
+        input,
+        this.store,
+        this.assetMirror(),
+        (parent, media, after) => {
+          if (!this.api.appendMedia)
+            throw new DefinitiveWriteError('Notion adapter cannot attach media');
+          return this.api.appendMedia(parent, media, after);
+        },
+        async () => {
+          const revision = this.store.pageRevision(id);
+          const page = await this.preflight(id, input, revision, false);
+          await this.api.validateSchema(page.source.data_source_id);
+          if (!this.store.isSourceActive(page.source.data_source_id))
+            throw new Error('Page is outside the active data sources');
+          return { page, revision };
+        },
+        (revision) => this.fetchBoundPage(id, revision),
+      ),
+    );
   }
 
   getNeighbors(pageId: string, depth: 1 | 2 = 1) {
@@ -293,8 +375,13 @@ export class KnowledgeService {
     return this.write('archive', { ...input, page_id: id }, () => this.api.archivePage(id));
   }
 
-  private async preflight(id: string, input: UpdateInput | ArchiveInput, revision: string | null) {
-    if (!input.expected_last_edited_time && !input.expected_content_hash) {
+  private async preflight(
+    id: string,
+    input: Preconditions,
+    revision: string | null,
+    requireVersion = true,
+  ) {
+    if (requireVersion && !input.expected_last_edited_time && !input.expected_content_hash) {
       throw new DefinitiveWriteError('Provide expected_last_edited_time or expected_content_hash');
     }
     const page = await this.fetchBoundPage(id, revision);
@@ -336,16 +423,7 @@ export class KnowledgeService {
         action === 'append' ? 'update' : action,
         target,
       );
-      if (!fresh) {
-        if (operation.request_hash !== hash)
-          throw new Error('Operation ID was used with a different request');
-        if (operation.state === 'pending')
-          throw new Error('Operation is pending; verify the remote outcome before retrying');
-        if (!operation.result_json) throw new Error('Operation is missing its recorded result');
-        const result = JSON.parse(operation.result_json);
-        if (operation.state === 'failed') throw new Error(result.message);
-        return result as WriteResult;
-      }
+      if (!fresh) return replayResult<WriteResult>(operation);
       const recordFailure = (error: unknown) => {
         this.store.settleOperation(operationId, 'failed', {
           message: error instanceof Error ? error.message : 'Write failed',

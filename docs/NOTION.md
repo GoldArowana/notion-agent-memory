@@ -12,7 +12,7 @@
 | `NOTION_DATA_SOURCE_ID` | UUID of the primary data source used for creates.                                                                                   |
 | `NOTION_ROOT_ID`        | Optional UUID of the direct parent page of the database. The server checks this binding.                                            |
 | `KB_CACHE_PATH`         | Local SQLite file. Defaults to `~/.notion-agent-memory/v2/knowledge.sqlite`. A registry shares this cache and its operation ledger. |
-| `KB_ENABLE_WRITES`      | `false` by default. Set to `true` to expose the four mutation tools and restart the MCP server.                                     |
+| `KB_ENABLE_WRITES`      | `false` by default. Set to `true` and restart the MCP server to enable page mutations and media ingestion.                          |
 
 Use `KB_EXTRA_DATA_SOURCE_IDS` for additional sources. Bare UUIDs have role `general`. Named entries accept `sources`, `notes`, `entities`, or `general`, for example `notes=11111111-1111-4111-8111-111111111111,entities=22222222-2222-4222-8222-222222222222`. The primary has role `sources`. Grant the integration access to each intended database. Each registered database must satisfy `NOTION_ROOT_ID` when it is configured. Use matching registry settings for processes sharing a cache. Removing a source takes its cached content out of the active scope.
 
@@ -35,7 +35,7 @@ If a reserved optional name has the wrong type, adjust its type or rename it bef
 
 A page body is composed of native Notion blocks. Reading walks nested children in order and keeps block IDs, types, parent IDs, and metadata. Captions, lists, code, quotes, and headings contribute readable page content. Search results for a block use a Notion page link with a block anchor. Child pages, child databases, and synced block copies keep their references. The index follows content owned by the source page.
 
-External assets keep their original URL. For a Notion-hosted file, consult its `url_expires_at` before using the temporary URL. When a cached URL on an active page has expired, `kb_get_page` refreshes that page and returns current file metadata. A failed refresh surfaces an error. Use the Notion page or block link for a durable reference. An asset row tracks its processing state and can later hold an OCR result or transcript. [Notion file objects](https://developers.notion.com/reference/file-object)
+External assets retain their original URL. Notion-hosted file URLs expire. Text sync queues eligible media, and the worker can refresh a hosted URL from the original block before streaming the file into the vault. Once mirrored, use `kb_get_asset` for a local file URI or a fresh signed S3 URL. The Notion block link identifies the citation. See the [media storage guide](ASSETS.md) and [Notion file objects](https://developers.notion.com/reference/file-object).
 
 ## Sync and write behavior
 
@@ -83,7 +83,7 @@ Plain stdio mode starts without a timer or a listener. Set `KB_BACKGROUND_SYNC_I
 node --env-file=/absolute/private/path/worker.env dist/index.js --sync-worker
 ```
 
-A standalone worker requires polling or a webhook port. A webhook-only worker drains the queue on receipt of an event. Use one listener per port. For a separate stdio client sharing the cache, keep the same Notion and registry settings and omit the worker port and polling interval.
+A standalone worker requires polling or a webhook port. A webhook-only worker wakes on a notification and checks periodically for jobs submitted through other cache connections. Use one listener per port. For a separate stdio client sharing the cache, keep the same Notion, registry and vault settings and omit the worker port and polling interval.
 
 1. Set `KB_WEBHOOK_PORT` and route a public HTTPS endpoint to `http://127.0.0.1:<port>/webhooks/notion`. The built-in listener binds to loopback.
 2. During registration, set `KB_WEBHOOK_VERIFICATION_FILE` to a **new file in an existing private directory**, leave `NOTION_WEBHOOK_SECRET` unset and start the receiver. Create the subscription in Notion. The handshake writes its token once. Windows uses the directory's inherited ACL.

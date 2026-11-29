@@ -6,7 +6,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { SyncJobs, SYNC_JOBS_SCHEMA, JOB_LEASE_MS } from '../dist/storage/sync-jobs.js';
+import {
+  SyncJobs,
+  SYNC_JOBS_SCHEMA,
+  SYNC_JOBS_SCHEMA_V3,
+  JOB_LEASE_MS,
+  migrateMirrorJobs,
+  runWithLease,
+} from '../dist/storage/sync-jobs.js';
 
 const page = '4f58bc92-83f6-4674-9f00-66d0b7ca772d';
 const source = 'c96341be-7949-4f5c-8f4f-da7e421a661b';
@@ -201,4 +208,139 @@ test('two simultaneous worker connections cannot acquire the same job', async (t
   } finally {
     await Promise.all(workers.map((w) => w.terminate()));
   }
+});
+
+test('v4 preserves v3 leases, payloads, indexes and webhook receipts when adding mirror jobs', (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(SYNC_JOBS_SCHEMA_V3);
+  const jobs = new SyncJobs(db);
+  assert.throws(() => jobs.enqueue({ job_type: 'mirror_asset', target_id: page }));
+  jobs.enqueueEvent('received', [
+    { job_type: 'sync_page', target_id: page, payload: { revision: 7 } },
+  ]);
+  const claim = jobs.claim();
+  jobs.enqueue({ job_type: 'tombstone_reconcile', target_id: source });
+  const rows = () => db.prepare('SELECT * FROM sync_jobs ORDER BY job_id').all();
+  const indexes = () =>
+    db
+      .prepare(
+        "SELECT name,sql FROM sqlite_schema WHERE type='index' AND tbl_name='sync_jobs' ORDER BY name",
+      )
+      .all();
+  const before = rows(),
+    keys = indexes();
+  db.exec('BEGIN IMMEDIATE');
+  migrateMirrorJobs(db);
+  db.exec('COMMIT');
+  assert.deepEqual(rows(), before);
+  assert.deepEqual(indexes(), keys);
+  assert.equal(jobs.enqueueEvent('received', []), false);
+  assert.equal(jobs.renew(claim), true);
+  assert.equal(jobs.complete(claim), true);
+  jobs.enqueue({ job_type: 'mirror_asset', target_id: page });
+  assert.equal(jobs.claimMirror(page).target_id, page);
+  assert.equal(jobs.claim().job_type, 'tombstone_reconcile');
+});
+
+test('manual and background mirror share a lease; a replaced binding schedules one followup', async (t) => {
+  const f = setup(t),
+    a = f.open(),
+    b = f.open();
+  a.db.exec('BEGIN IMMEDIATE');
+  const id = a.jobs.enqueueMirrorInTransaction(page);
+  a.db.exec('COMMIT');
+  const lease = b.jobs.claim();
+  assert.equal(lease.job_id, id);
+  assert.equal(a.jobs.requestMirror(page), id);
+  assert.equal(a.jobs.claimMirror(page), null);
+  a.db.exec('BEGIN IMMEDIATE');
+  a.jobs.enqueueMirrorInTransaction(page, true);
+  a.db.exec('COMMIT');
+  assert.equal(b.jobs.complete(lease), true);
+  const current = a.jobs.claimMirror(page);
+  assert.equal(current.job_id, id);
+  assert.notEqual(current.lease_token, lease.lease_token);
+  const signed = new Error('https://example.test/object?secret=test-secret');
+  await assert.rejects(
+    runWithLease(a.jobs, current, async () => {
+      throw signed;
+    }),
+    signed,
+  );
+  const row = b.db
+    .prepare('SELECT status,last_error,next_run_at FROM sync_jobs WHERE job_id=?')
+    .get(id);
+  assert.equal(row.status, 'queued');
+  assert.equal(row.last_error, 'Asset mirror failed');
+  assert.equal(b.jobs.claimMirror(), null);
+  f.advance(1000);
+  assert.equal(b.jobs.claimMirror(undefined, undefined, Date.parse(row.next_run_at) - 1), null);
+  assert.equal(await runWithLease(b.jobs, b.jobs.claimMirror(), async () => 42), 42);
+  assert.equal(b.jobs.counts().queued, 0);
+});
+
+test('a foreground claim and wake time respect active source, page, policy and current blob', (t) => {
+  const { db, jobs: seed } = setup(t).open();
+  db.exec(`CREATE TEMP TABLE active_data_sources(data_source_id TEXT PRIMARY KEY);
+    CREATE TABLE sources(page_id TEXT PRIMARY KEY,data_source_id TEXT,status TEXT);
+    CREATE TABLE media_assets(asset_id TEXT PRIMARY KEY,block_id TEXT UNIQUE,page_id TEXT,mirror_eligible INTEGER,blob_sha256 TEXT,hosting_type TEXT);`);
+  const hidden = '297908d7-ac3e-4b1c-9292-b835fd5f2a03';
+  db.prepare("INSERT INTO sources VALUES(?,?,'active'),(?,?,'active')").run(
+    page,
+    source,
+    hidden,
+    hidden,
+  );
+  db.prepare('INSERT INTO active_data_sources VALUES(?)').run(source);
+  // Older caches can retain an asset ID distinct from the canonical queue target (block ID).
+  db.prepare(
+    "INSERT INTO media_assets VALUES('legacy-asset-a',?,?,1,NULL,'notion_hosted'),('legacy-asset-b',?,?,1,NULL,'external')",
+  ).run(page, page, hidden, hidden);
+  let now = Date.parse('2026-11-29T08:00:00Z');
+  const clock = () => now;
+  const jobs = new SyncJobs(db, clock, { mirrorExternalMedia: true });
+  assert.equal(jobs.requestMirror(hidden), null);
+  seed.enqueue({ job_type: 'mirror_asset', target_id: hidden, priority: 100 });
+  assert.equal(jobs.claim(), null);
+  assert.equal(jobs.nextDelayMs(), null);
+  seed.enqueue({ job_type: 'mirror_asset', target_id: page });
+  assert.equal(jobs.claimMirror(undefined, hidden), null);
+  assert.equal(jobs.claimMirror(hidden), null);
+  assert.equal(jobs.claimMirror(undefined, page).target_id, page);
+  db.prepare('INSERT INTO active_data_sources VALUES(?)').run(hidden);
+  db.prepare("UPDATE media_assets SET blob_sha256='verified' WHERE block_id=?").run(hidden);
+  assert.equal(jobs.requestMirror(hidden), null);
+  assert.equal(jobs.claimMirror(), null);
+  db.prepare('UPDATE media_assets SET blob_sha256=NULL,mirror_eligible=0 WHERE block_id=?').run(
+    hidden,
+  );
+  assert.equal(jobs.claimMirror(), null);
+  db.prepare('UPDATE media_assets SET mirror_eligible=1 WHERE block_id=?').run(hidden);
+  const hostedOnly = new SyncJobs(db, clock, { mirrorExternalMedia: false });
+  assert.equal(hostedOnly.requestMirror(hidden), null);
+  assert.equal(hostedOnly.claimMirror(), null);
+  assert.equal(jobs.claimMirror().target_id, hidden);
+
+  // The upload and binding can commit immediately before the worker disappears.
+  db.prepare("UPDATE media_assets SET blob_sha256='bound' WHERE block_id=?").run(hidden);
+  now += JOB_LEASE_MS;
+  assert.equal(hostedOnly.recoverExpired(), 2);
+  const state = db.prepare(
+    "SELECT status,last_error FROM sync_jobs WHERE job_type='mirror_asset' AND target_id=?",
+  );
+  assert.equal(state.get(hidden).status, 'completed');
+  assert.equal(state.get(hidden).last_error, null);
+  assert.equal(state.get(page).status, 'queued');
+
+  // A content change during the next lease is superseded when its page is archived.
+  now += 1000;
+  const active = jobs.claimMirror(page);
+  db.exec('BEGIN IMMEDIATE');
+  jobs.enqueueMirrorInTransaction(page, true);
+  db.prepare("UPDATE sources SET status='archived' WHERE page_id=?").run(page);
+  db.exec('COMMIT');
+  assert.equal(jobs.complete(active), true);
+  assert.equal(state.get(page).status, 'completed');
+  assert.equal(jobs.counts().queued, 0);
 });

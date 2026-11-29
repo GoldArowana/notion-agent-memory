@@ -1,11 +1,75 @@
 import assert from 'node:assert/strict';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../dist/config.js';
 
 const dataSourceId = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
 const env = { NOTION_TOKEN: 'test-token', NOTION_DATA_SOURCE_ID: dataSourceId };
+
+test('local vault defaults, byte caps and explicit ingest roots use native paths', () => {
+  const defaults = loadConfig(env);
+  assert.equal(defaults.assetDir, join(dirname(defaults.cachePath), 'assets'));
+  assert.equal(defaults.maxBytes, 500 * 1024 * 1024);
+  assert.equal(defaults.mirrorExternalMedia, true);
+  assert.deepEqual(defaults.ingestRoots, []);
+  assert.equal(defaults.s3, undefined);
+  const dirs = [resolve('fixtures/in'), resolve('sample')];
+  const configured = loadConfig({
+    ...env,
+    KB_INGEST_ROOTS: dirs.join(delimiter),
+    KB_ASSET_DIR: 'data/blobs',
+    KB_MAX_ASSET_BYTES: '10240',
+    KB_MIRROR_EXTERNAL_MEDIA: 'false',
+  });
+  assert.deepEqual(configured.ingestRoots, dirs);
+  assert.equal(configured.assetDir, resolve('data/blobs'));
+  assert.equal(configured.maxBytes, 10240);
+  assert.equal(configured.mirrorExternalMedia, false);
+  assert.throws(() => loadConfig({ ...env, KB_INGEST_ROOTS: 'relative' }), /KB_INGEST_ROOTS/);
+  for (const size of ['0', '-1', '512MB', '9007199254740992']) {
+    assert.throws(() => loadConfig({ ...env, KB_MAX_ASSET_BYTES: size }), /KB_MAX_ASSET_BYTES/);
+  }
+  assert.throws(
+    () => loadConfig({ ...env, KB_MIRROR_EXTERNAL_MEDIA: 'off' }),
+    /KB_MIRROR_EXTERNAL_MEDIA/,
+  );
+});
+
+test('S3 credentials require a complete configuration; invalid URLs are never echoed', () => {
+  const s3 = {
+    KB_S3_ENDPOINT: 'https://objects.example.test/',
+    KB_S3_BUCKET: 'demo',
+    KB_S3_ACCESS_KEY_ID: 'fixture-id',
+    KB_S3_SECRET_ACCESS_KEY: 'fixture-secret',
+    KB_S3_PUBLIC_BASE_URL: 'https://cdn.example.test/media/',
+  };
+  assert.throws(
+    () => loadConfig({ ...env, KB_S3_SECRET_ACCESS_KEY: s3.KB_S3_SECRET_ACCESS_KEY }),
+    /KB_S3_ENDPOINT/,
+  );
+  const config = loadConfig({ ...env, ...s3 });
+  assert.equal(config.s3.region, 'auto');
+  assert.equal(config.s3.endpoint, 'https://objects.example.test');
+  assert.equal(config.s3.publicBaseUrl, 'https://cdn.example.test/media');
+  assert.equal(
+    loadConfig({ ...env, ...s3, KB_S3_ENDPOINT: 'http://127.0.0.1:9000' }).s3.endpoint,
+    'http://127.0.0.1:9000',
+  );
+  for (const [key, value] of [
+    ['KB_S3_ENDPOINT', 'http://remote.example.test'],
+    ['KB_S3_PUBLIC_BASE_URL', 'https://secret@example.test/'],
+    ['KB_S3_ENDPOINT', 'https://example.test/?token=fixture-secret'],
+  ]) {
+    assert.throws(
+      () => loadConfig({ ...env, ...s3, [key]: value }),
+      (error) =>
+        error.message.includes(key) &&
+        !error.message.includes(value) &&
+        !error.message.includes('fixture-secret'),
+    );
+  }
+});
 
 test('config normalizes IDs, keeps cache paths platform-native and requires explicit writes', () => {
   const first = loadConfig({

@@ -45,12 +45,14 @@ export interface MediaAsset {
   page_id: string;
   modality: Modality;
   hosting_type: 'notion_hosted' | 'external';
+  filename?: string | null;
+  blob_sha256?: string | null;
   original_url: string;
   url_expires_at: string | null;
   persistent_uri: string | null;
   sha256: string | null;
   transcript_or_ocr: string | null;
-  processing_status: 'pending' | 'mirrored' | 'indexed' | 'failed';
+  processing_status: 'pending_mirror' | 'mirrored' | 'pending_ai' | 'indexed' | 'failed';
 }
 export interface PageSnapshot {
   /** Fingerprint of the listing before paginated relation properties are expanded. */

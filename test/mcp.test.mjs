@@ -10,7 +10,15 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const dataSource = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
-const readTools = ['kb_get_neighbors', 'kb_get_page', 'kb_search', 'kb_status', 'kb_sync'];
+const readTools = [
+  'kb_get_asset',
+  'kb_get_neighbors',
+  'kb_get_page',
+  'kb_mirror_assets',
+  'kb_search',
+  'kb_status',
+  'kb_sync',
+];
 
 async function launch(t, writable) {
   const dir = await mkdtemp(join(tmpdir(), 'notion-mcp-'));
@@ -77,7 +85,7 @@ function unpack(reply) {
   return JSON.parse(reply.result.content[0].text);
 }
 
-test('modern stdio discovery exposes five tools in read-only mode and rejects a direct write', async (t) => {
+test('modern stdio discovery exposes seven tools in read-only mode and rejects a direct write', async (t) => {
   const { rpc } = await launch(t, false);
   const _meta = {
     'io.modelcontextprotocol/protocolVersion': '2026-07-28',
@@ -99,6 +107,7 @@ test('modern stdio discovery exposes five tools in read-only mode and rejects a 
   );
   assert.equal(status.knowledge_edges, 0);
   assert.equal(status.sync_jobs.queued, 0);
+  assert.deepEqual(status.vault, { totalBlobs: 0, totalVaultBytes: 0, pendingMirrorCount: 0 });
   const blocked = await rpc('tools/call', {
     _meta,
     name: 'kb_create_page',
@@ -107,7 +116,7 @@ test('modern stdio discovery exposes five tools in read-only mode and rejects a 
   assert.ok(blocked.error || blocked.result?.isError);
 });
 
-test('legacy stdio client negotiates and exercises all nine tools against native Notion payloads', async (t) => {
+test('legacy stdio client discovers twelve tools and exercises page and graph operations against native Notion payloads', async (t) => {
   const { rpc, send } = await launch(t, true);
   const init = await rpc('initialize', {
     protocolVersion: '2025-11-25',
@@ -121,6 +130,7 @@ test('legacy stdio client negotiates and exercises all nine tools against native
     result.tools.map((entry) => entry.name).sort(),
     [
       ...readTools,
+      'kb_ingest_media',
       'kb_create_page',
       'kb_update_page',
       'kb_append_blocks',

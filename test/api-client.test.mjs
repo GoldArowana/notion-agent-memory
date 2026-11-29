@@ -125,6 +125,86 @@ test('recurses ordered nested blocks, paginates siblings, and collects hosted an
   assert.equal(calls.length, 5);
 });
 
+test('refreshes the signed URL of a nested hosted asset under its current registered page', async () => {
+  const fileUrl = 'https://objects.example/assets/clip.mp4';
+  const expiry = '2026-01-02T09:00:00.000Z';
+  const target = {
+    block_id: uuid(5),
+    page_id: pageId,
+    modality: 'video',
+    original_url: fileUrl + '?old',
+  };
+  const media = {
+    ...block(5, 'video', { type: 'file', file: { url: fileUrl + '?fresh', expiry_time: expiry } }),
+    parent: { type: 'block_id', block_id: uuid(4) },
+  };
+  const container = {
+    ...block(4, 'toggle', {}, true),
+    parent: { type: 'page_id', page_id: pageId },
+  };
+  let source = dataSource;
+  const { client, calls } = fixture(({ path }) => {
+    if (path === 'blocks/' + target.block_id) return media;
+    if (path === 'blocks/' + uuid(4)) return container;
+    if (path === 'pages/' + pageId)
+      return { ...page, parent: { type: 'data_source_id', data_source_id: source } };
+    assert.fail(path);
+  });
+  assert.deepEqual(await client.refreshHostedAsset(target), {
+    original_url: fileUrl + '?fresh',
+    url_expires_at: expiry,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.path),
+    ['blocks/' + target.block_id, 'blocks/' + uuid(4), 'pages/' + pageId],
+  );
+  source = uuid(100);
+  await assert.rejects(client.refreshHostedAsset(target), /outside the configured data sources/);
+  source = dataSource;
+  container.parent.page_id = uuid(101);
+  await assert.rejects(client.refreshHostedAsset(target), /no longer belongs/);
+  container.parent.page_id = pageId;
+  await assert.rejects(
+    client.refreshHostedAsset({ ...target, original_url: fileUrl + '.replaced' }),
+    /media was replaced/,
+  );
+  media.video.file.expiry_time = edited;
+  await assert.rejects(client.refreshHostedAsset(target), /current file expiry/);
+  container.in_trash = true;
+  await assert.rejects(client.refreshHostedAsset(target), /no longer active/);
+});
+
+test('ingestion appends native media with full caption at the requested sibling and returns its assigned ID', async () => {
+  const caption = '中'.repeat(1999) + '🎥 field notes';
+  const url = 'https://cdn.example/cas/abcd';
+  const { client, calls } = fixture(({ path, method, body }) => {
+    assert.equal(path, 'blocks/' + pageId + '/children');
+    assert.equal(method, 'PATCH');
+    const [entry] = body.children;
+    assert.equal(entry.object, 'block');
+    assert.deepEqual(body.position, { type: 'after_block', after_block: { id: uuid(4) } });
+    assert.deepEqual(entry[entry.type].external, { url });
+    assert.equal(entry[entry.type].caption.map((run) => run.text.content).join(''), caption);
+    assert.equal(entry[entry.type].name, entry.type === 'file' ? 'recording.wav' : undefined);
+    return list([{ id: uuid(6) }]);
+  });
+  for (const modality of ['image', 'audio', 'video', 'pdf', 'file']) {
+    assert.equal(
+      await client.appendMedia(
+        pageId,
+        { modality, caption, url, filename: 'recording.wav' },
+        uuid(4),
+      ),
+      uuid(6),
+    );
+  }
+  await assert.rejects(
+    client.appendMedia(pageId, { modality: 'file', url: 'file:///local' }),
+    DefinitiveWriteError,
+  );
+  assert.equal(calls.length, 5);
+});
+
 test('incremental queries keep inclusive timestamps, sorting, cursors; incomplete results fail closed', async () => {
   const { client, calls } = fixture(({ path, body }) => {
     if (path !== query) return schema;

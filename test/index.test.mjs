@@ -1,3 +1,4 @@
+import { restoreV3MediaSchema } from './asset-migration-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -88,6 +89,7 @@ test('v1 cache gains searchable breadcrumbs in place without changing native met
 
   store = undefined;
   db = new DatabaseSync(file);
+  restoreV3MediaSchema(db);
   // Reconstruct the v1 storage format, including native keys named like index fields.
   db.exec(
     `DROP TABLE sync_webhook_events; DROP TABLE sync_jobs; DROP TABLE knowledge_edges; DROP TABLE data_sources;
@@ -97,7 +99,7 @@ test('v1 cache gains searchable breadcrumbs in place without changing native met
   const rowids = () => db.prepare('SELECT rowid FROM search_chunks ORDER BY rowid').all();
   const original = rowids();
   store = new SqliteStore(file);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
   assert.deepEqual(store.dataSources()[0].watermark_page_ids, [id(1)]);
   assert.equal(store.dataSources()[0].watermark_iso, snapshot.source.last_edited_time);
   assert.deepEqual(rowids(), original);

@@ -185,3 +185,42 @@ test('worker dispatch targets one page or source and forwards the minimum revisi
     [{ page_id: id }, edited],
   ]);
 });
+
+test('a sleeping webhook worker notices externally queued mirrors and reserves a lane for page sync', async (t) => {
+  const { jobs, tick } = setup(t);
+  const transfers = Promise.withResolvers(),
+    seen = [];
+  const engine = { sync: async ({ page_id }) => seen.push(['sync_page', page_id]) };
+  const mirror = async (id, job) => {
+    assert.equal(job.target_id, id);
+    assert.ok(job.lease_token);
+    seen.push([job.job_type, id]);
+    await transfers.promise;
+  };
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    runJob: (job) => runSyncJob(engine, job, mirror),
+  });
+  scheduler.start();
+  await tick(1);
+  const work = Array.from({ length: 3 }, () => randomUUID());
+  for (const id of work) jobs.enqueue({ job_type: 'mirror_asset', target_id: id });
+  // An unrelated foreground sync in another process cannot directly wake this worker.
+  await tick(5000);
+  assert.deepEqual(
+    seen.map(([type]) => type),
+    ['mirror_asset', 'mirror_asset'],
+  );
+  const pageId = randomUUID();
+  jobs.enqueueEvent(randomUUID(), [{ job_type: 'sync_page', target_id: pageId, priority: 100 }]);
+  scheduler.wake();
+  await tick(1);
+  assert.deepEqual(seen.at(-1), ['sync_page', pageId]);
+  assert.deepEqual(jobs.counts(), { queued: 1, running: 2, dead_letter: 0 });
+  transfers.resolve();
+  await tick(1);
+  await tick(1);
+  await scheduler.stop();
+  assert.deepEqual(jobs.counts(), { queued: 0, running: 0, dead_letter: 0 });
+});

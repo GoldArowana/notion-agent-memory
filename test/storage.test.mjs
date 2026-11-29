@@ -1,3 +1,4 @@
+import { restoreV3MediaSchema } from './asset-migration-fixture.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,7 +57,7 @@ function media(block, fields = {}) {
     persistent_uri: null,
     sha256: null,
     transcript_or_ocr: null,
-    processing_status: 'pending',
+    processing_status: 'pending_mirror',
     ...fields,
   };
 }
@@ -83,7 +84,7 @@ test('versioned WAL cache reopens across independent connections and rejects a n
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
   if (process.platform !== 'win32') {
     assert.equal(statSync(dirname(path)).mode & 0o077, 0);
     assert.equal(statSync(path).mode & 0o077, 0);
@@ -135,7 +136,15 @@ test('single-page incremental refresh preserves unaffected FTS rows and cascades
   const other = page(2, ['marker']);
   store.upsertPage(snapshot);
   store.upsertPage(other);
-  assert.deepEqual(store.getPage(id(1)), snapshot);
+  const loaded = store.getPage(id(1));
+  const binding = loaded.media_assets[0];
+  assert.deepEqual(
+    Object.fromEntries(Object.keys(snapshot.media_assets[0]).map((k) => [k, binding[k]])),
+    snapshot.media_assets[0],
+  );
+  assert.deepEqual({ ...loaded, media_assets: [] }, { ...snapshot, media_assets: [] });
+  assert.equal(binding.blob_sha256, null);
+  assert.equal(binding.mirror_attempts, 0);
   db.exec(
     `CREATE TABLE touched(id TEXT); CREATE TRIGGER changed_chunk AFTER UPDATE ON search_chunks BEGIN INSERT INTO touched VALUES(new.page_id); END;`,
   );
@@ -441,4 +450,99 @@ test('a moved media block retains matching enrichment and invalidates reads of t
   assert.equal(store.getPage(id(2)).media_assets[0].persistent_uri, 's3://bucket/photo');
   assert.equal(store.search({ query: 'movingneedle' })[0].page_id, id(2));
   assert.equal(store.commitSyncRead(id(1), oldRevision, original).applied, false);
+});
+
+test('schema 3 migration preserves old enrichment and noncanonical asset handles, and enqueues real block IDs', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3-media-'));
+  const file = join(dir, 'cache.sqlite');
+  let store = new SqliteStore(file);
+  const db = new DatabaseSync(file);
+  t.after(() => {
+    store?.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const snapshot = page(31, ['one', 'two']);
+  const [one, two] = snapshot.blocks;
+  snapshot.media_assets = [media(one), media(two)];
+  store.upsertPage(snapshot);
+  store.close();
+  store = undefined;
+  restoreV3MediaSchema(db);
+  db.prepare(
+    "UPDATE media_assets SET asset_id=?,persistent_uri='file:///old',sha256=?,transcript_or_ocr='legacy OCR',processing_status='indexed' WHERE block_id=?",
+  ).run('legacy-figure', '9'.repeat(64), one.block_id);
+  db.prepare('UPDATE media_assets SET asset_id=? WHERE block_id=?').run(id(672), two.block_id);
+  db.exec('PRAGMA user_version=3');
+  store = new SqliteStore(file);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(store.assets.metrics().totalBlobs, 0);
+  assert.equal(store.assets.get('legacy-figure').transcript_or_ocr, 'legacy OCR');
+  assert.equal(store.assets.get('legacy-figure').blob_sha256, null);
+  assert.equal(store.assets.getByBlock(one.block_id).sha256, '9'.repeat(64));
+  assert.equal(store.assets.getByBlock(one.block_id).persistent_uri, 'file:///old');
+  assert.ok(
+    db
+      .prepare(
+        "SELECT 1 FROM sync_jobs WHERE target_id=? AND job_type='mirror_asset' AND status='queued'",
+      )
+      .get(two.block_id),
+  );
+  store.upsertPage(snapshot);
+  assert.equal(store.assets.getByBlock(one.block_id).asset_id, 'legacy-figure');
+  assert.equal(store.assets.get(id(672)).block_id, two.block_id);
+  assert.equal(store.search({ query: 'legacy OCR' })[0].block_id, one.block_id);
+  assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('an interrupted mirror cannot bind across archive and restoration, and a local-only handle follows source scope', (t) => {
+  const { store, path } = openDisk(t);
+  store.bind(id(90), [id(91)]);
+  const snapshot = page(4, ['asset'], { data_source_id: id(91) });
+  const b = snapshot.blocks[0];
+  snapshot.media_assets = [media(b)];
+  store.upsertPage(snapshot);
+  const observed = store.assets.getByBlock(b.block_id);
+  assert.equal(store.assets.beginAttempt(observed), true);
+  const blob = store.assets.putBlob({
+    sha256: 'e'.repeat(64),
+    byte_size: 72,
+    mime_type: 'image/png',
+    storage_backend: 'local_fs',
+    storage_key: 'cas/e',
+    public_or_cdn_url: null,
+  });
+  const local = {
+    asset_id: id(787),
+    page_id: snapshot.source.page_id,
+    modality: 'image',
+    blob,
+    filename: 'a.png',
+    caption: 'local',
+    persistent_uri: 'file:///cas/e',
+  };
+  assert.throws(
+    () =>
+      store.assets.saveLocal(local, () => {
+        throw Error('receipt failure');
+      }),
+    /receipt/,
+  );
+  assert.equal(store.assets.getLocal(local.asset_id), null);
+  assert.equal(store.assets.saveLocal(local).block_id, null);
+  store.markArchived(snapshot.source.page_id);
+  assert.equal(store.assets.getLocal(local.asset_id), null);
+  store.upsertPage(snapshot);
+  assert.equal(store.assets.bindBlob(observed, blob, local.persistent_uri), false);
+  assert.equal(store.jobs.counts().queued, 1);
+  assert.equal(store.assets.getLocal(local.asset_id).blob_sha256, blob.sha256);
+  const restricted = new SqliteStore(path);
+  try {
+    restricted.bind(id(90));
+    assert.equal(restricted.assets.getLocal(local.asset_id), null);
+    assert.equal(restricted.assets.get(b.block_id), null);
+  } finally {
+    restricted.close();
+  }
 });

@@ -135,7 +135,8 @@ test('media blocks preserve captions, hosted URL expiries and external links for
     assert.equal(asset.hosting_type, 'external');
     assert.equal(asset.url_expires_at, null);
     assert.equal(asset.block_id, mapped.block_id);
-    assert.equal(asset.processing_status, 'pending');
+    assert.equal(asset.processing_status, 'pending_mirror');
+    assert.equal(asset.filename, 'media');
   }
   const signed = {
     type: 'file',
@@ -146,6 +147,12 @@ test('media blocks preserve captions, hosted URL expiries and external links for
   assert.equal(asset.original_url, signed.file.url);
   assert.equal(asset.url_expires_at, when);
   assert.equal(asset.hosting_type, 'notion_hosted');
+  assert.equal(asset.filename, 'file');
+  const named = {
+    ...signed,
+    file: { ...signed.file, url: 'https://example.org/media/%E8%AE%B2%E5%BA%A7.wav?token=abc' },
+  };
+  assert.equal(mapBlock(rawBlock('audio', named), page, null, 0).asset.filename, '讲座.wav');
   assert.throws(() => toNotionBlock({ type: 'image', url: 'file:///x' }), /HTTP/);
 });
 

@@ -3,6 +3,8 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { loadConfig } from './config.js';
+import { AssetMirrorService } from './assets/mirror-service.js';
+import { LocalFsVault, S3CompatibleVault } from './assets/vault.js';
 import { createMcpServer } from './mcp/server.js';
 import { NotionApiClient } from './notion/api-client.js';
 import { KnowledgeService } from './service/knowledge-service.js';
@@ -24,13 +26,25 @@ async function main() {
       '--sync-worker requires KB_WEBHOOK_PORT or KB_BACKGROUND_SYNC_INTERVAL_SECONDS',
     );
 
-  const store = new SqliteStore(config.cachePath);
+  const store = new SqliteStore(config.cachePath, {
+    mirrorExternalMedia: config.mirrorExternalMedia,
+  });
   process.once('exit', () => store.close());
-  const service = new KnowledgeService(store, new NotionApiClient(config), config);
+  const api = new NotionApiClient(config);
+  const vault = config.s3 ? new S3CompatibleVault(config.s3) : new LocalFsVault(config.assetDir);
+  const assets = new AssetMirrorService({
+    store,
+    vault,
+    refreshBlock: (asset) => api.refreshHostedAsset(asset),
+    stageOptions: { maxBytes: config.maxBytes, ingestRoots: config.ingestRoots },
+    mirrorExternal: config.mirrorExternalMedia,
+  });
+  const service = new KnowledgeService(store, api, { ...config, assets });
   const scheduler = new SyncScheduler({
     jobs: store.jobs,
     dataSources: () => store.dataSources(),
-    runJob: (job) => runSyncJob(service.syncEngine, job),
+    runJob: (job) =>
+      runSyncJob(service.syncEngine, job, (id, claim) => assets.mirrorJob(id, claim)),
     intervalSeconds: config.intervalSeconds,
     onError: report,
   });

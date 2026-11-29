@@ -4,6 +4,7 @@ import { KINDS, MODALITIES, NOTION_ID_PATTERN, TEXT_BLOCK_TYPES } from '../domai
 import type { KnowledgeService } from '../service/knowledge-service.js';
 
 const id = z.string().regex(NOTION_ID_PATTERN);
+const assetId = z.string().min(1);
 const kind = z.enum(KINDS);
 const modality = z.enum(MODALITIES);
 const title = z.string().trim().min(1);
@@ -61,7 +62,7 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_status',
     {
       description:
-        'Show registered Notion data sources and watermarks, job queue depths, graph and local index counts.',
+        'Show data sources and watermarks, queue depths, graph and index counts, vault bytes and pending media.',
       inputSchema: z.strictObject({}),
       annotations: { readOnlyHint: true },
     },
@@ -80,6 +81,32 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
       }),
     },
     async (input) => response(await service.sync(input)),
+  );
+  server.registerTool(
+    'kb_get_asset',
+    {
+      description:
+        'Read one indexed asset, its Notion block link, media metadata and current vault access URL. Supply exactly one ID.',
+      inputSchema: z.strictObject({
+        asset_id: assetId.exactOptional(),
+        block_id: id.exactOptional(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => response(await service.getAsset(input)),
+  );
+  server.registerTool(
+    'kb_mirror_assets',
+    {
+      description:
+        'Mirror a specific asset, the media on one page, or pending mirror jobs across registered sources. Returns transfer and deduplication counts.',
+      inputSchema: z.strictObject({
+        asset_id: assetId.exactOptional(),
+        page_id: id.exactOptional(),
+      }),
+      annotations: { destructiveHint: false },
+    },
+    async (input) => response(await service.mirrorAssets(input)),
   );
   server.registerTool(
     'kb_get_neighbors',
@@ -123,6 +150,24 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
   );
 
   if (enableWrites) {
+    server.registerTool(
+      'kb_ingest_media',
+      {
+        description:
+          'Store media from one allowed local_path or HTTPS url. Attach it with a native caption when a durable public URL is available. An optional operation_id identifies retries.',
+        inputSchema: z.strictObject({
+          ...target,
+          operation_id: mutation.operation_id.exactOptional(),
+          modality,
+          caption: z.string().exactOptional(),
+          after_block_id: id.exactOptional(),
+          local_path: z.string().min(1).exactOptional(),
+          url: z.url({ protocol: /^https$/ }).exactOptional(),
+        }),
+        annotations: { destructiveHint: false, idempotentHint: true },
+      },
+      async (input) => response(await service.ingestMedia(input)),
+    );
     server.registerTool(
       'kb_create_page',
       {

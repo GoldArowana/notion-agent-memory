@@ -4,8 +4,9 @@ import {
   normalizeId,
   UncertainWriteError,
 } from '../domain/types.js';
-import type { PageFields, PageSnapshot } from '../domain/types.js';
+import type { MediaAsset, Modality, PageFields, PageSnapshot } from '../domain/types.js';
 import {
+  assetLocationIdentity,
   mapPage,
   propertiesHash,
   contentBlockToAst,
@@ -65,6 +66,10 @@ function editTime(value: unknown): string {
 function idOf(value: unknown): string {
   if (typeof value !== 'string') throw new Error('Missing ID in Notion response');
   return normalizeId(value);
+}
+
+function inTrash(item: Json): boolean {
+  return item.in_trash === true || item.archived === true || item.is_archived === true;
 }
 
 class PageUnavailableError extends Error {}
@@ -328,7 +333,7 @@ export class NotionApiClient {
       if (row.object === 'data_source' || row.object === 'database') continue;
       if (row.object !== 'page')
         throw new Error('Unrecognized result from Notion data source query');
-      if (row.in_trash === true || row.archived === true || row.is_archived === true) continue;
+      if (inTrash(row)) continue;
       const id = idOf(row.id);
       const last_edited_time = editTime(row.last_edited_time);
       const hash =
@@ -412,6 +417,58 @@ export class NotionApiClient {
     return { page, owner };
   }
 
+  /** A cached block can move or be replaced while an old download URL expires. */
+  async refreshHostedAsset(
+    asset: Pick<MediaAsset, 'block_id' | 'page_id' | 'modality' | 'original_url'>,
+  ): Promise<{ original_url: string; url_expires_at: string }> {
+    const blockId = normalizeId(asset.block_id);
+    const pageId = normalizeId(asset.page_id);
+    let id = blockId;
+    let file: Json | undefined;
+    const visited = new Set<string>();
+    for (;;) {
+      if (visited.has(id)) throw new Error('Cyclic Notion block parent chain');
+      visited.add(id);
+      const block = await this.request(`blocks/${id}`);
+      if (block.object !== 'block' || idOf(block.id) !== id || inTrash(block))
+        throw new Error('Notion media or enclosing block is no longer active');
+      if (id === blockId) {
+        if (block.type !== asset.modality) throw new Error('Notion media block has changed type');
+        const payload = object(block[asset.modality]);
+        if (payload.type !== 'file') throw new Error('Notion media is no longer a hosted file');
+        file = object(payload.file);
+      } else if (
+        block.type === 'child_page' ||
+        block.type === 'child_database' ||
+        (block.type === 'synced_block' && object(block.synced_block).synced_from != null)
+      ) {
+        throw new Error('Notion media is outside the indexed page content');
+      }
+      const parent = object(block.parent);
+      if (parent.type === 'page_id' && idOf(parent.page_id) === pageId) break;
+      if (parent.type !== 'block_id')
+        throw new Error('Notion media no longer belongs to the indexed page');
+      id = idOf(parent.block_id);
+    }
+    const { page, owner } = await this.pageMetadata(pageId);
+    if (inTrash(page)) throw new Error('Notion media page is no longer active');
+    if (this.rootId) await this.validateSchema(owner);
+    const url = file?.url;
+    const expires = file?.expiry_time;
+    if (typeof url !== 'string' || !URL.canParse(url)) throw new Error('Invalid Notion hosted URL');
+    const address = new URL(url);
+    if (address.protocol !== 'https:' || address.username || address.password)
+      throw new Error('Invalid Notion hosted URL');
+    if (
+      assetLocationIdentity('notion_hosted', url) !==
+      assetLocationIdentity('notion_hosted', asset.original_url)
+    )
+      throw new Error('Notion media was replaced; sync the page before mirroring');
+    if (typeof expires !== 'string' || !(Date.parse(expires) > this.now()))
+      throw new Error('Notion did not return a current file expiry');
+    return { original_url: url, url_expires_at: expires };
+  }
+
   private async completeRelations(pageId: string, properties: Json): Promise<Json> {
     const full = { ...properties };
     for (const [name, raw] of Object.entries(properties)) {
@@ -450,7 +507,7 @@ export class NotionApiClient {
     if (this.rootId) await this.validateSchema(owner);
     const schema = await this.currentSchema(owner);
     const rawProperties = object(page.properties);
-    const archived = page.in_trash === true || page.archived === true || page.is_archived === true;
+    const archived = inTrash(page);
     const observedProperties = archived
       ? rawProperties
       : await this.completeRelations(id, rawProperties);
@@ -531,6 +588,29 @@ export class NotionApiClient {
     position: InsertPosition = 'end',
   ): Promise<string[]> {
     return this.appendPrepared(parentId, prepareInsertion(nodes), position);
+  }
+
+  async appendMedia(
+    parentId: string,
+    media: { modality: Modality; url: string; caption?: string; filename?: string },
+    afterBlockId?: string,
+  ): Promise<string> {
+    if (!URL.canParse(media.url)) throw new DefinitiveWriteError('Invalid external media URL');
+    const url = new URL(media.url);
+    if (url.protocol !== 'https:' || url.username || url.password)
+      throw new DefinitiveWriteError('Notion media requires an HTTPS URL without credentials');
+    const node = contentBlockToAst({
+      type: media.modality,
+      url: media.url,
+      ...(media.caption === undefined ? {} : { caption: media.caption }),
+    });
+    if (node.type === 'file' && media.filename) node.name = media.filename;
+    const ids = await this.appendBlocks(
+      parentId,
+      [node],
+      afterBlockId ? { after: afterBlockId } : 'end',
+    );
+    return ids[0]!;
   }
 
   async appendSection(

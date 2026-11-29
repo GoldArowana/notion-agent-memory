@@ -1,4 +1,4 @@
-import { JOB_LEASE_MS, type ClaimedJob, type SyncJobs } from '../storage/sync-jobs.js';
+import { runWithLease, type ClaimedJob, type SyncJobs } from '../storage/sync-jobs.js';
 import type { SyncEngine } from './sync-engine.js';
 
 interface SchedulerOptions {
@@ -9,7 +9,15 @@ interface SchedulerOptions {
   onError?: (error: unknown) => void;
 }
 
-export function runSyncJob(engine: SyncEngine, job: ClaimedJob) {
+export function runSyncJob(
+  engine: SyncEngine,
+  job: ClaimedJob,
+  mirror?: (assetId: string, claim: ClaimedJob) => Promise<unknown>,
+) {
+  if (job.job_type === 'mirror_asset') {
+    if (!mirror) throw new Error('Asset mirror is not configured for this worker');
+    return mirror(job.target_id, job);
+  }
   if (job.job_type === 'sync_page') {
     const minimum = job.payload.minimum_edited_time;
     return engine.sync(
@@ -30,7 +38,7 @@ export class SyncScheduler {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private dueAt = Infinity;
   private readonly inflight = new Set<Promise<void>>();
-  private activeScans = 0;
+  private activeBulkJobs = 0;
   private readonly intervalMs: number;
   private readonly inventoryMs: number;
   private nextSweep = -Infinity;
@@ -103,23 +111,28 @@ export class SyncScheduler {
     try {
       const periodicDelay = this.enqueueSweeps(Date.now());
       while (this.started && this.inflight.size < 3) {
-        // Keep one lane available for a notification even during long source imports.
-        const job = jobs.claim(this.activeScans >= 2);
+        // Two slow media transfers or imports leave one lane for a page notification.
+        const job = jobs.claim(this.activeBulkJobs >= 2);
         if (!job) break;
-        const scan = job.job_type !== 'sync_page';
-        if (scan) this.activeScans++;
+        const bulk = job.job_type !== 'sync_page';
+        if (bulk) this.activeBulkJobs++;
         const task = Promise.resolve().then(() => this.execute(job));
         this.inflight.add(task);
         void task.finally(() => {
-          if (scan) this.activeScans--;
+          if (bulk) this.activeBulkJobs--;
           this.inflight.delete(task);
           this.wake();
         });
       }
       // Busy workers wake the pump on settlement. Delayed retries and expired leases
       // must wake even in webhook-only mode, when no periodic sweep is configured.
-      const queueDelay = this.inflight.size < 3 ? jobs.nextDelayMs(this.activeScans >= 2) : null;
-      this.schedule(Math.min(periodicDelay, queueDelay ?? Infinity));
+      // A foreground MCP process sharing this SQLite file can enqueue a new asset
+      // while a standalone webhook worker is idle; that process cannot call wake().
+      const queueDelay =
+        this.inflight.size < 3
+          ? Math.min(5000, jobs.nextDelayMs(this.activeBulkJobs >= 2) ?? Infinity)
+          : Infinity;
+      this.schedule(Math.min(periodicDelay, queueDelay));
     } catch (error) {
       this.report(error);
       this.schedule(1000);
@@ -132,29 +145,16 @@ export class SyncScheduler {
 
   private async execute(job: ClaimedJob): Promise<void> {
     const { jobs, runJob } = this.options;
-    const heartbeat = setInterval(
-      () => {
-        try {
-          if (!jobs.renew(job)) clearInterval(heartbeat);
-        } catch (error) {
-          this.report(error);
-        }
-      },
-      Math.floor(JOB_LEASE_MS / 3),
-    );
     try {
-      try {
-        await runJob(job);
-      } catch (error) {
-        jobs.fail(job, error);
-        return;
-      }
-      jobs.complete(job);
-    } catch (error) {
-      // If SQLite was temporarily unavailable at settlement, lease expiry recovers it.
-      this.report(error);
-    } finally {
-      clearInterval(heartbeat);
+      await runWithLease(
+        jobs,
+        job,
+        () => runJob(job),
+        (error) => this.report(error),
+      );
+    } catch {
+      // The queue records the failure. Avoid logging signed URLs from download errors.
+      this.report(new Error(`Background ${job.job_type} job did not complete`));
     }
   }
 
