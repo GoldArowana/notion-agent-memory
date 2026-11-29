@@ -232,6 +232,10 @@ function stableContent(value: unknown): unknown {
   );
 }
 
+export function propertiesHash(properties: Record<string, unknown>): string {
+  return canonicalHash(stableContent(properties));
+}
+
 export function mapPage(
   raw: unknown,
   dataSourceId: string,
@@ -256,7 +260,7 @@ export function mapPage(
         .map((item) => string(record(item).name))
         .filter(Boolean)
     : [];
-  const status = page.in_trash || page.archived ? 'archived' : 'active';
+  const status = page.in_trash || page.archived || page.is_archived ? 'archived' : 'active';
   const hashedBlocks = blocks
     .map((block) => ({
       id: block.block_id,

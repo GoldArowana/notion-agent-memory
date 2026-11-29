@@ -2,32 +2,79 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { normalizeId } from './domain/types.js';
 
+const roles = ['sources', 'notes', 'entities', 'general'] as const;
+type SourceRole = (typeof roles)[number];
+
+function readId(name: string, value: string | undefined) {
+  if (!value?.trim()) throw new Error(name + ' is required');
+  try {
+    return normalizeId(value.trim());
+  } catch {
+    throw new Error(name + ' must be a Notion UUID');
+  }
+}
+
+function extraSources(value: string | undefined, primary: string) {
+  const registered = new Map<string, SourceRole>();
+  for (const entry of value?.trim() ? value.split(',') : []) {
+    const parts = entry.trim().split('=');
+    const role = parts.length === 1 ? 'general' : parts[0]?.trim();
+    if (parts.length > 2 || !roles.includes(role as SourceRole))
+      throw new Error('KB_EXTRA_DATA_SOURCE_IDS contains an unknown source role');
+    const id = readId('KB_EXTRA_DATA_SOURCE_IDS', parts.at(-1));
+    if (id === primary) continue;
+    if (registered.has(id) && registered.get(id) !== role)
+      throw new Error('KB_EXTRA_DATA_SOURCE_IDS assigns conflicting roles to one source');
+    registered.set(id, role as SourceRole);
+  }
+  return {
+    extraDataSourceIds: [...registered.keys()],
+    extraDataSourceRoles: Object.fromEntries(registered),
+  };
+}
+
+function integerSetting(name: string, value: string | undefined, min: number, max: number) {
+  if (!value?.trim()) return undefined;
+  const number = Number(value.trim());
+  if (!/^\d+$/.test(value.trim()) || !Number.isSafeInteger(number) || number < min || number > max)
+    throw new Error(name + ' must be an integer between ' + min + ' and ' + max);
+  return number;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const token = env.NOTION_TOKEN?.trim();
   if (!token) throw new Error('NOTION_TOKEN is required');
-
-  function readId(name: 'NOTION_DATA_SOURCE_ID' | 'NOTION_ROOT_ID'): string {
-    const value = env[name]?.trim();
-    if (!value) throw new Error(name + ' is required');
-    try {
-      return normalizeId(value);
-    } catch {
-      throw new Error(name + ' must be a Notion UUID');
-    }
-  }
-
+  const dataSourceId = readId('NOTION_DATA_SOURCE_ID', env.NOTION_DATA_SOURCE_ID);
   const writes = env.KB_ENABLE_WRITES?.trim() || 'false';
-  if (writes !== 'true' && writes !== 'false') {
+  if (writes !== 'true' && writes !== 'false')
     throw new Error('KB_ENABLE_WRITES must be true or false');
-  }
   const configuredPath = env.KB_CACHE_PATH?.trim();
+  const webhookPort = integerSetting('KB_WEBHOOK_PORT', env.KB_WEBHOOK_PORT, 1, 65535);
+  const intervalSeconds =
+    integerSetting(
+      'KB_BACKGROUND_SYNC_INTERVAL_SECONDS',
+      env.KB_BACKGROUND_SYNC_INTERVAL_SECONDS,
+      0,
+      2147483,
+    ) ?? 0;
+  const webhookSecret = env.NOTION_WEBHOOK_SECRET?.trim();
+  const verificationFile = env.KB_WEBHOOK_VERIFICATION_FILE?.trim();
+  if (webhookPort && !webhookSecret && !verificationFile)
+    throw new Error(
+      'KB_WEBHOOK_PORT requires NOTION_WEBHOOK_SECRET or KB_WEBHOOK_VERIFICATION_FILE for initial verification',
+    );
   return {
     token,
-    dataSourceId: readId('NOTION_DATA_SOURCE_ID'),
-    ...(env.NOTION_ROOT_ID?.trim() ? { rootId: readId('NOTION_ROOT_ID') } : {}),
+    dataSourceId,
+    ...extraSources(env.KB_EXTRA_DATA_SOURCE_IDS, dataSourceId),
+    ...(env.NOTION_ROOT_ID?.trim() ? { rootId: readId('NOTION_ROOT_ID', env.NOTION_ROOT_ID) } : {}),
     cachePath: configuredPath
       ? resolve(configuredPath)
       : join(homedir(), '.notion-agent-memory', 'v2', 'knowledge.sqlite'),
     enableWrites: writes === 'true',
+    intervalSeconds,
+    ...(webhookPort ? { webhookPort } : {}),
+    ...(webhookSecret ? { webhookSecret } : {}),
+    ...(verificationFile && !webhookSecret ? { verificationFile: resolve(verificationFile) } : {}),
   };
 }

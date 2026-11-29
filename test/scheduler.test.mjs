@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { setImmediate as immediate } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { SYNC_JOBS_SCHEMA, SyncJobs } from '../dist/storage/sync-jobs.js';
+import { SyncScheduler, runSyncJob } from '../dist/sync/scheduler.js';
+
+const start = Date.parse('2026-11-29T00:00:00Z');
+function setup(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: start });
+  const db = new DatabaseSync(':memory:');
+  db.exec(SYNC_JOBS_SCHEMA);
+  const jobs = new SyncJobs(db);
+  t.after(() => db.close());
+  async function tick(ms) {
+    t.mock.timers.tick(ms);
+    await immediate();
+  }
+  return { jobs, tick };
+}
+
+test('wake drains at most three jobs, heartbeats active work, and shutdown leaves the rest durable', async (t) => {
+  const { jobs, tick } = setup(t);
+  let finish;
+  const gate = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const seen = [];
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    runJob: async (job) => {
+      seen.push(job);
+      await gate;
+    },
+  });
+  for (let i = 0; i < 5; i++) jobs.enqueue({ job_type: 'sync_page', target_id: randomUUID() });
+  await tick(1000);
+  assert.equal(seen.length, 0);
+  scheduler.start();
+  for (let i = 0; i < 6; i++) scheduler.wake();
+  await tick(1);
+  assert.equal(seen.length, 3);
+  assert.deepEqual(jobs.counts(), { queued: 2, running: 3, dead_letter: 0 });
+  let stopped = false;
+  const stop = scheduler.stop().then(() => {
+    stopped = true;
+  });
+  scheduler.wake();
+  for (let i = 0; i < 7; i++) await tick(10_000);
+  assert.equal(jobs.recoverExpired(), 0);
+  assert.equal(stopped, false);
+  finish();
+  await stop;
+  assert.deepEqual(jobs.counts(), { queued: 2, running: 0, dead_letter: 0 });
+  scheduler.start();
+  await tick(1);
+  await scheduler.stop();
+  assert.equal(seen.length, 5);
+  assert.equal(new Set(seen.map((job) => job.job_id)).size, 5);
+});
+
+test('webhook-only workers wake immediately and retry with the queue backoff without a new event', async (t) => {
+  const { jobs, tick } = setup(t);
+  const attempts = [];
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    runJob: async (job) => {
+      attempts.push([job.attempts, Date.now()]);
+      if (job.attempts < 3) throw Error('Notion unavailable');
+    },
+  });
+  scheduler.start();
+  await tick(1);
+  jobs.enqueueEvent(randomUUID(), [
+    { job_type: 'sync_page', target_id: randomUUID(), priority: 100 },
+  ]);
+  scheduler.wake();
+  await tick(1);
+  assert.equal(attempts.length, 1);
+  await tick(500);
+  assert.equal(attempts.length, 1);
+  await tick(501);
+  assert.equal(attempts.length, 2);
+  await tick(1500);
+  assert.equal(attempts.length, 2);
+  await tick(501);
+  await scheduler.stop();
+  assert.deepEqual(
+    attempts.map((a) => a[0]),
+    [1, 2, 3],
+  );
+  assert.deepEqual(jobs.counts(), { queued: 0, running: 0, dead_letter: 0 });
+});
+
+test('periodic scans are per source; inventories respect persisted full-scan times and their slower cadence', async (t) => {
+  const { jobs, tick } = setup(t);
+  const first = randomUUID(),
+    second = randomUUID();
+  const records = [
+    { data_source_id: first, last_full_reconcile_at: null },
+    { data_source_id: second, last_full_reconcile_at: new Date(start).toISOString() },
+  ];
+  const runs = [];
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => records,
+    intervalSeconds: 60,
+    runJob: async (job) => {
+      runs.push([job.job_type, job.target_id]);
+    },
+  });
+  scheduler.start();
+  await tick(1);
+  await tick(1);
+  assert.equal(runs.length, 3);
+  const ofType = (type) =>
+    runs
+      .filter(([kind]) => kind === type)
+      .map(([, id]) => id)
+      .sort();
+  assert.deepEqual(ofType('incremental_sweep'), [first, second].sort());
+  assert.deepEqual(ofType('tombstone_reconcile'), [first]);
+  await tick(60_000);
+  assert.equal(ofType('incremental_sweep').length, 4);
+  assert.deepEqual(ofType('tombstone_reconcile'), [first]);
+  await tick(3_600_000);
+  await tick(1);
+  assert.equal(ofType('tombstone_reconcile').length, 3);
+  await scheduler.stop();
+});
+
+test('a page notification gets a worker while a backlog of slow source sweeps is running', async (t) => {
+  const { jobs, tick } = setup(t);
+  const scans = Promise.withResolvers();
+  const seen = [];
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    runJob: async (job) => {
+      seen.push(job.job_type);
+      if (job.job_type !== 'sync_page') await scans.promise;
+    },
+  });
+  for (let i = 0; i < 5; i++)
+    jobs.enqueue({ job_type: 'incremental_sweep', target_id: randomUUID() });
+  scheduler.start();
+  await tick(1);
+  assert.deepEqual(seen, ['incremental_sweep', 'incremental_sweep']);
+  jobs.enqueueEvent(randomUUID(), [
+    { job_type: 'sync_page', target_id: randomUUID(), priority: 100 },
+  ]);
+  scheduler.wake();
+  await tick(1);
+  assert.deepEqual(seen, ['incremental_sweep', 'incremental_sweep', 'sync_page']);
+  const stop = scheduler.stop();
+  scans.resolve();
+  await stop;
+  assert.equal(jobs.counts().queued, 3);
+});
+
+test('worker dispatch targets one page or source and forwards the minimum revision for delayed page reads', async () => {
+  const id = randomUUID(),
+    seen = [];
+  const engine = {
+    sync: async (args, minimum) => {
+      seen.push([args, minimum]);
+    },
+  };
+  for (const job_type of ['sync_page', 'incremental_sweep', 'tombstone_reconcile']) {
+    await runSyncJob(engine, { target_id: id, job_type, payload: { in_trash: true } });
+  }
+  const edited = new Date(start).toISOString();
+  await runSyncJob(engine, {
+    target_id: id,
+    job_type: 'sync_page',
+    payload: { minimum_edited_time: edited },
+  });
+  assert.deepEqual(seen, [
+    [{ page_id: id }, undefined],
+    [{ mode: 'incremental', data_source_id: id }, undefined],
+    [{ mode: 'tombstone_sweep', data_source_id: id }, undefined],
+    [{ page_id: id }, edited],
+  ]);
+});

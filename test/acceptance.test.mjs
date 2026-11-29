@@ -140,7 +140,7 @@ function notion(t) {
   };
 }
 
-test('after reopening the cache an inclusive cursor discovers late pages and edits with the same timestamp', async (t) => {
+test('after reopening the cache the overlap discovers a late page and a targeted refresh finds a content-only edit', async (t) => {
   const remote = notion(t);
   const edited = remote.addPage('Interview');
   const group = remote.block(edited, 'toggle', { rich_text: richText('Recordings') }, true);
@@ -159,7 +159,17 @@ test('after reopening the cache an inclusive cursor discovers late pages and edi
   assert.equal(sync.mode, 'incremental');
   assert.equal(sync.indexed, 2);
   assert.equal(sync.last_synced_edited_time, firstEdit);
-  assert.equal(remote.queries.at(-1).filter.last_edited_time.on_or_after, firstEdit);
+  assert.equal(
+    remote.queries.at(-1).filter.last_edited_time.on_or_after,
+    new Date(Date.parse(firstEdit) - 60_000).toISOString(),
+  );
+  assert.equal(sync.pagesUpdated, 1);
+  assert.equal(sync.pagesSkippedUnchanged, 1);
+  // The listing still reports the same metadata for this content-only change.
+  // A page event (or an explicit page_id) bypasses metadata-based skipping.
+  assert.equal(service.search({ query: 'audiocaption' }).length, 0);
+  const targeted = await service.sync({ page_id: edited.id });
+  assert.equal(targeted.pagesUpdated, 1);
   const [found] = service.search({ query: 'audiocaption', modality: 'audio' });
   assert.equal(found.block_id, clip.id);
   assert.equal(found.page_id, edited.id);
@@ -196,6 +206,7 @@ test('a truncated full scan preserves an unseen page and the previous watermark 
   assert.equal(sync.last_synced_edited_time, nextEdit);
   assert.equal(sync.archived, 1);
   assert.equal(service.search({ query: 'archivedneedle' }).length, 0);
+  await assert.rejects(service.getPage(missing.id), /archived|accessible/);
 });
 
 test('a partial native update stays pending across restart and cannot append twice', async (t) => {

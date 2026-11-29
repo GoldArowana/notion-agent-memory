@@ -53,6 +53,8 @@ export interface MediaAsset {
   processing_status: 'pending' | 'mirrored' | 'indexed' | 'failed';
 }
 export interface PageSnapshot {
+  /** Fingerprint of the listing before paginated relation properties are expanded. */
+  listing_properties_hash?: string;
   source: Source;
   blocks: Block[];
   media_assets: MediaAsset[];

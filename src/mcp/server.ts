@@ -61,7 +61,7 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_status',
     {
       description:
-        'Show the bound Notion data source, local index counts, pending media, and sync watermark.',
+        'Show registered Notion data sources and watermarks, job queue depths, graph and local index counts.',
       inputSchema: z.strictObject({}),
       annotations: { readOnlyHint: true },
     },
@@ -71,10 +71,28 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_sync',
     {
       description:
-        'Refresh the local index. Set force_full to reconcile all pages, including removals.',
-      inputSchema: z.strictObject({ force_full: z.boolean().exactOptional() }),
+        'Sync the registered sources, reconcile their active page inventory, or immediately refresh a page by ID.',
+      inputSchema: z.strictObject({
+        mode: z.enum(['incremental', 'tombstone_sweep', 'full']).exactOptional(),
+        page_id: id.exactOptional(),
+        data_source_id: id.exactOptional(),
+        force_full: z.boolean().exactOptional().describe('Compatibility alias for mode=full.'),
+      }),
     },
     async (input) => response(await service.sync(input)),
+  );
+  server.registerTool(
+    'kb_get_neighbors',
+    {
+      description:
+        'Find incoming and outgoing Notion relations and page mentions, with the citing block and snippet, up to two hops.',
+      inputSchema: z.strictObject({
+        page_id: id,
+        depth: z.union([z.literal(1), z.literal(2)]).exactOptional(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ page_id, depth }) => response(service.getNeighbors(page_id, depth)),
   );
   server.registerTool(
     'kb_search',

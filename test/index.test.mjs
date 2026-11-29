@@ -80,6 +80,7 @@ test('v1 cache gains searchable breadcrumbs in place without changing native met
   const snapshot = page();
   store = new SqliteStore(file);
   store.upsertPage(snapshot);
+  store.setState('last_synced_edited_time', snapshot.source.last_edited_time);
   const operation = id(901);
   store.claimOperation(operation, 'immutable', 'update', id(1));
   store.settleOperation(operation, 'completed', { receipt: true });
@@ -89,11 +90,16 @@ test('v1 cache gains searchable breadcrumbs in place without changing native met
   db = new DatabaseSync(file);
   // Reconstruct the v1 storage format, including native keys named like index fields.
   db.exec(
-    "UPDATE blocks SET rich_metadata_json=json_extract(rich_metadata_json,'$.native'); PRAGMA user_version=1;",
+    `DROP TABLE sync_webhook_events; DROP TABLE sync_jobs; DROP TABLE knowledge_edges; DROP TABLE data_sources;
+     DROP INDEX sources_by_inventory; ALTER TABLE sources DROP COLUMN properties_hash; ALTER TABLE sources DROP COLUMN sync_revision;
+     UPDATE blocks SET rich_metadata_json=json_extract(rich_metadata_json,'$.native'); PRAGMA user_version=1;`,
   );
   const rowids = () => db.prepare('SELECT rowid FROM search_chunks ORDER BY rowid').all();
   const original = rowids();
   store = new SqliteStore(file);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.deepEqual(store.dataSources()[0].watermark_page_ids, [id(1)]);
+  assert.equal(store.dataSources()[0].watermark_iso, snapshot.source.last_edited_time);
   assert.deepEqual(rowids(), original);
   assert.deepEqual(store.getPage(id(1)), snapshot);
   const metadata = () =>

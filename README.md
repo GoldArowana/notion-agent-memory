@@ -1,6 +1,6 @@
 # Notion Agent Memory
 
-A local MCP server that turns a Notion data source into a searchable knowledge base. Keep writing in ordinary Notion pages. An agent can search a Chinese or English phrase, open the exact matching block, and read the surrounding page with its media captions.
+A local MCP server that turns one or more Notion data sources into a searchable knowledge base. Keep writing in ordinary Notion pages. An agent can search a Chinese or English phrase, open the exact matching block, and read the surrounding page with its media captions.
 
 ## Run the server
 
@@ -33,14 +33,16 @@ A stdio server waits for an MCP client. To connect a client, give it the Node ex
 }
 ```
 
-On Windows, paths such as `C:/work/notion-agent-memory/dist/index.js` work in the same JSON. The server can also inherit the five variables documented in [Notion setup](docs/NOTION.md).
+On Windows, paths such as `C:/work/notion-agent-memory/dist/index.js` work in the same JSON. The server can also inherit the settings documented in [Notion setup](docs/NOTION.md).
 
 ## Search a notebook
 
-1. Call `kb_status` to see the configured data source, cache counts, pending media count, and sync watermark.
-2. Call `kb_sync` with `{}` to build the initial index. Later calls request pages edited **at or after** the watermark. Use `{"force_full":true}` to rescan the source and reconcile pages that disappeared.
+1. Call `kb_status` to see registered sources, their watermarks, job counts, pending media, and graph size.
+2. Call `kb_sync` with `{}` to build the initial index. Later calls overlap each watermark by 60 seconds and skip unchanged page trees. Use `{"mode":"tombstone_sweep"}` for an ID inventory or `{"page_id":"<uuid>"}` to force a fresh read of one page.
 3. Call `kb_search` with `{"query":"实验结果 latency"}`. Optionally supply `scope`, `kind`, `tags`, or `modality`. Each block result includes its section headings in `heading_path` and links directly to that block.
 4. Pass a result's `page_id` to `kb_get_page` for its metadata, Markdown, block outline, and media assets.
+
+Use `kb_get_neighbors` with a page ID and depth 1 or 2 to follow Notion relations and mentions across your sources. An inline mention includes the citing block, its excerpt and its link. To add another source, enable periodic polling, or receive signed updates, see the [sync and webhook guide](docs/NOTION.md#background-sync-and-webhooks).
 
 Search ranks word matches with SQLite FTS5 and BM25. `Intl.Segmenter` splits multilingual input into words. Multiple terms can match independently, and adjacent terms get a phrase boost. Image, audio, video, PDF, and file blocks carry captions and hosting metadata. The registry includes slots for persistent object URIs, checksums, OCR, and transcripts for a future processing stage.
 
@@ -85,6 +87,7 @@ src/
   storage/                   Versioned SQLite schema, FTS5, word segmentation
   notion/                    Rich block AST, Markdown codec, reconciliation and Notion API
   service/knowledge-service.ts   Sync, retrieval, and idempotent mutations
+  sync/                      Incremental sync, webhooks, and background jobs
   mcp/server.ts              Tool registration and input validation
   index.ts                   Stdio entry point
 test/                        Storage, API, service, and MCP protocol tests

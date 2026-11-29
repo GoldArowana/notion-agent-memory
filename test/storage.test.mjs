@@ -83,7 +83,7 @@ test('versioned WAL cache reopens across independent connections and rejects a n
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
   if (process.platform !== 'win32') {
     assert.equal(statSync(dirname(path)).mode & 0o077, 0);
     assert.equal(statSync(path).mode & 0o077, 0);
@@ -230,8 +230,8 @@ test('asset processing survives a signed URL refresh, is indexed by transcript, 
   assert.equal(store.getPage(id(1)).media_assets[0].persistent_uri, null);
   assert.deepEqual(store.search(input), []);
   assert.equal(store.stats().pending_media, 1);
-  assert.equal(store.archiveMissing(new Set()), 1);
-  assert.equal(store.archiveMissing(new Set()), 0);
+  assert.equal(store.finishSync(id(90), {}, new Set()), 1);
+  assert.equal(store.finishSync(id(90), {}, new Set()), 0);
   assert.equal(store.getPage(id(1)).source.status, 'archived');
   assert.deepEqual(store.search({ query: '会议' }), []);
   assert.equal(store.stats().media_assets, 0);
@@ -275,4 +275,170 @@ test('ledger records one durable claim and outcome, including ambiguous pending 
   } finally {
     peer.close();
   }
+});
+
+test('tombstones and watermarks apply only to their inventory and restore FTS when a page reappears', (t) => {
+  const { store, db } = openDisk(t);
+  store.bind(id(90), [id(91)], { [id(91)]: 'notes' });
+  const first = page(1, ['firsthit']);
+  const second = page(2, ['secondhit'], { data_source_id: id(91) });
+  store.upsertPage(first);
+  store.upsertPage(second);
+  const candidates = store.activeInventory(id(90));
+  store.upsertPage(page(3, ['newarrival']));
+  assert.equal(
+    store.finishSync(
+      id(90),
+      {
+        watermark_iso: now,
+        watermark_page_ids: [id(3), id(1), id(3)],
+        schema_hash: 'schema1',
+        last_full_reconcile_at: now,
+      },
+      new Set(),
+      candidates,
+    ),
+    1,
+  );
+  assert.equal(store.getPage(id(1)).source.status, 'archived');
+  assert.equal(store.search({ query: 'firsthit' }).length, 0);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM chunks_fts WHERE chunks_fts MATCH 'firsthit'").get().n,
+    0,
+  );
+  assert.equal(store.search({ query: 'secondhit' }).length, 1);
+  assert.equal(store.search({ query: 'newarrival' }).length, 1);
+  const [primary, notes] = store.dataSources();
+  assert.equal(primary.role, 'sources');
+  assert.deepEqual(primary.watermark_page_ids, [id(1), id(3)]);
+  assert.equal(notes.role, 'notes');
+  assert.equal(notes.watermark_iso, null);
+  store.finishSync(id(90), { watermark_iso: now, watermark_page_ids: [id(5)] });
+  store.finishSync(id(90), {
+    watermark_iso: '2026-01-01T00:00:00.000Z',
+    watermark_page_ids: [id(7)],
+  });
+  assert.deepEqual(store.dataSources()[0].watermark_page_ids, [id(1), id(3), id(5)]);
+  assert.equal(store.upsertPage(first), 0);
+  assert.equal(store.search({ query: 'firsthit' })[0].page_id, id(1));
+
+  store.bind(id(90));
+  assert.equal(store.search({ query: 'secondhit' }).length, 0);
+  assert.equal(store.stats().sources, 2);
+  assert.equal(store.pageFingerprint(id(2)), null);
+  assert.equal(store.getPage(id(2)), null);
+  assert.throws(() => store.upsertPage(second), /unregistered/);
+  store.bind(id(90), [id(91)]);
+  assert.equal(store.getPage(id(2)).source.status, 'archived');
+  assert.equal(store.dataSources()[1].watermark_iso, null);
+  assert.deepEqual(store.search({ query: 'secondhit' }), []);
+  store.upsertPage(second);
+  assert.equal(store.search({ query: 'secondhit' }).length, 1);
+});
+
+test('matching content hashes preserve media enrichment across URL changes; changed hashes discard it', (t) => {
+  const { store } = openDisk(t);
+  const photo = page(1, ['diagram']);
+  photo.media_assets = [
+    media(photo.blocks[0], {
+      sha256: 'same',
+      transcript_or_ocr: 'heliograph',
+      processing_status: 'indexed',
+    }),
+  ];
+  store.upsertPage(photo);
+  photo.media_assets = [
+    media(photo.blocks[0], { sha256: 'same', original_url: 'https://new.example/path' }),
+  ];
+  store.upsertPage(photo);
+  assert.equal(store.search({ query: 'heliograph' }).length, 1);
+  photo.media_assets[0].sha256 = 'different';
+  store.upsertPage(photo);
+  assert.equal(store.search({ query: 'heliograph' }).length, 0);
+});
+
+test('a stale inventory cannot archive a page freshly committed by another connection', (t) => {
+  const { store, path } = openDisk(t);
+  store.bind(id(90), [id(91)]);
+  const source = page(1, ['snapshot']);
+  store.upsertPage(source);
+  const baseline = store.activeInventory(id(90));
+  const peer = new SqliteStore(path);
+  try {
+    source.source.synced_at = '2026-05-05T05:06:00.000Z';
+    source.source.content_hash = 'revalidated';
+    source.blocks[0].plain_text = 'revalidated';
+    peer.upsertPage(source);
+    assert.equal(store.finishSync(id(90), { last_full_reconcile_at: now }, new Set(), baseline), 0);
+    assert.equal(store.search({ query: 'revalidated' }).length, 1);
+    source.source.data_source_id = id(91);
+    peer.upsertPage(source);
+    assert.equal(store.markArchived(id(1), id(90)), 0);
+    assert.equal(store.getPage(id(1)).source.data_source_id, id(91));
+  } finally {
+    peer.close();
+  }
+});
+
+test('separate connections cannot broaden another reader or resurrect a page after a newer sync', (t) => {
+  const { store, path } = openDisk(t);
+  const peer = new SqliteStore(path);
+  try {
+    store.bind(id(90));
+    peer.bind(id(90), [id(91)]);
+    const secret = page(2, ['secondaryonly'], { data_source_id: id(91) });
+    peer.upsertPage(secret);
+    assert.deepEqual(store.search({ query: 'secondaryonly' }), []);
+    assert.equal(store.isSourceActive(id(91)), false);
+    assert.equal(store.pageFingerprint(id(2)), null);
+    assert.equal(store.getPage(id(2)), null);
+    assert.deepEqual(
+      store.dataSources().map((row) => row.data_source_id),
+      [id(90)],
+    );
+    assert.throws(() => store.upsertPage(secret), /unregistered/);
+    const fresh = page(3, ['first ever']);
+    assert.equal(store.pageRevision(id(3)), null);
+    assert.equal(peer.commitSyncRead(id(3), null, null).applied, true);
+    assert.equal(store.commitSyncRead(id(3), null, fresh).applied, false);
+    assert.equal(store.commitSyncRead(id(3), store.pageRevision(id(3)), fresh).applied, true);
+    assert.equal(store.getState('missing_page:' + id(3)), null);
+    const snap = page(1, ['priorbody']);
+    store.upsertPage(snap);
+    const original = store.pageFingerprint(id(1)).revision;
+    peer.markArchived(id(1));
+    assert.deepEqual(store.commitSyncRead(id(1), original, snap), {
+      applied: false,
+      edges: 0,
+      archived: 0,
+    });
+    assert.equal(store.search({ query: 'priorbody' }).length, 0);
+    const archived = store.pageFingerprint(id(1)).revision;
+    assert.equal(store.commitSyncRead(id(1), archived, snap).applied, true);
+    assert.equal(store.commitSyncRead(id(1), original, null).applied, false);
+    assert.equal(store.search({ query: 'priorbody' }).length, 1);
+  } finally {
+    peer.close();
+  }
+});
+
+test('a moved media block retains matching enrichment and invalidates reads of the old owner', (t) => {
+  const { store } = openDisk(t);
+  const original = page(1, ['asset']);
+  original.media_assets = [
+    media(original.blocks[0], {
+      persistent_uri: 's3://bucket/photo',
+      transcript_or_ocr: 'movingneedle',
+      processing_status: 'indexed',
+    }),
+  ];
+  store.upsertPage(original);
+  const oldRevision = store.pageRevision(id(1));
+  const dest = page(2, []);
+  dest.blocks = [{ ...original.blocks[0], page_id: id(2) }];
+  dest.media_assets = [media(dest.blocks[0])];
+  store.upsertPage(dest);
+  assert.equal(store.getPage(id(2)).media_assets[0].persistent_uri, 's3://bucket/photo');
+  assert.equal(store.search({ query: 'movingneedle' })[0].page_id, id(2));
+  assert.equal(store.commitSyncRead(id(1), oldRevision, original).applied, false);
 });

@@ -1,14 +1,20 @@
-import { DefinitiveWriteError, normalizeId, UncertainWriteError } from '../domain/types.js';
-import type { Block, MediaAsset, PageFields, PageSnapshot } from '../domain/types.js';
 import {
-  mapBlock,
+  canonicalHash,
+  DefinitiveWriteError,
+  normalizeId,
+  UncertainWriteError,
+} from '../domain/types.js';
+import type { PageFields, PageSnapshot } from '../domain/types.js';
+import {
   mapPage,
+  propertiesHash,
   contentBlockToAst,
   toNotionProperties,
   validateSchema,
   type PropertySchema,
 } from './block-mapper.js';
 
+import { readPageTree } from './page-tree.js';
 import { astFromBlocks, type AstBlock } from './ast.js';
 import { parseMarkdown } from './markdown-codec.js';
 import {
@@ -34,6 +40,7 @@ interface ClientOptions {
   token: string;
   dataSourceId: string;
   rootId?: string;
+  extraDataSourceIds?: readonly string[];
   fetch?: typeof fetch;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -58,6 +65,14 @@ function editTime(value: unknown): string {
 function idOf(value: unknown): string {
   if (typeof value !== 'string') throw new Error('Missing ID in Notion response');
   return normalizeId(value);
+}
+
+class PageUnavailableError extends Error {}
+class QueryLimitError extends Error {}
+
+/** Only authoritative page metadata responses can retire a previously indexed page. */
+export function isPageUnavailable(error: unknown): boolean {
+  return error instanceof PageUnavailableError;
 }
 
 class HttpError extends Error {
@@ -142,10 +157,15 @@ export class NotionApiClient {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly random: () => number;
   private readonly limiter: RateLimiter;
-  private schema: PropertySchema | undefined;
+  private readonly sources: Set<string>;
+  private readonly schemas = new Map<string, { properties: PropertySchema; hash: string }>();
 
   constructor(private options: ClientOptions) {
     this.dataSourceId = normalizeId(options.dataSourceId);
+    this.sources = new Set([
+      this.dataSourceId,
+      ...(options.extraDataSourceIds ?? []).map(normalizeId),
+    ]);
     this.rootId = options.rootId ? normalizeId(options.rootId) : undefined;
     this.send = options.fetch ?? globalThis.fetch;
     this.now = options.now ?? Date.now;
@@ -224,9 +244,10 @@ export class NotionApiClient {
     }
   }
 
-  private async loadSchema(): Promise<PropertySchema> {
-    const dataSource = await this.request(`data_sources/${this.dataSourceId}`);
-    if (idOf(dataSource.id) !== this.dataSourceId || dataSource.in_trash === true) {
+  private async loadSchema(sourceId: string) {
+    if (!this.sources.has(sourceId)) throw new Error('Unknown Notion data source');
+    const dataSource = await this.request(`data_sources/${sourceId}`);
+    if (idOf(dataSource.id) !== sourceId || dataSource.in_trash === true) {
       throw new Error('Invalid or trashed Notion data source');
     }
     if (this.rootId) {
@@ -240,25 +261,37 @@ export class NotionApiClient {
         throw new Error('Notion database is outside the configured root page');
       }
     }
-    return validateSchema(dataSource);
+    const schema = {
+      properties: validateSchema(dataSource),
+      hash: canonicalHash(dataSource.properties),
+    };
+    this.schemas.set(sourceId, schema);
+    return schema;
   }
 
-  async validateSchema(): Promise<void> {
-    this.schema = undefined;
-    this.schema = await this.loadSchema();
+  async validateSchema(sourceId = this.dataSourceId): Promise<string> {
+    const id = normalizeId(sourceId);
+    this.schemas.delete(id);
+    return (await this.loadSchema(id)).hash;
   }
 
-  private async currentSchema(): Promise<PropertySchema> {
-    return (this.schema ??= await this.loadSchema());
+  private async currentSchema(sourceId = this.dataSourceId): Promise<PropertySchema> {
+    return (this.schemas.get(sourceId) ?? (await this.loadSchema(sourceId))).properties;
   }
 
-  private async *pages(fetchPage: (cursor: string | null) => Promise<Json>): AsyncGenerator<Json> {
+  private async *pages(
+    fetchPage: (cursor: string | null) => Promise<Json>,
+    onLimit?: () => void,
+  ): AsyncGenerator<Json> {
     const seen = new Set<string>();
     let cursor: string | null = null;
     for (;;) {
       const page = await fetchPage(cursor);
       if (page.request_status && object(page.request_status).type === 'incomplete') {
-        throw new Error('Notion returned an incomplete query; sync cannot advance');
+        if (object(page.request_status).incomplete_reason !== 'query_result_limit_reached')
+          throw new Error('Notion returned an incomplete query; sync cannot advance');
+        if (!onLimit) throw new QueryLimitError('Notion query exceeded the per-query limit');
+        onLimit();
       }
       if (!Array.isArray(page.results) || typeof page.has_more !== 'boolean') {
         throw new Error('Invalid Notion pagination response');
@@ -273,92 +306,190 @@ export class NotionApiClient {
     }
   }
 
-  async *listPages(since: string | null): AsyncGenerator<{ id: string; last_edited_time: string }> {
-    await this.currentSchema();
+  async *listPages(
+    since: string | null,
+    sourceId = this.dataSourceId,
+    inventory = false,
+  ): AsyncGenerator<{ id: string; last_edited_time: string; properties_hash?: string }> {
+    const source = normalizeId(sourceId);
+    if (this.rootId) await this.validateSchema(source);
+    else await this.currentSchema(source);
+    const path = `data_sources/${source}/query` + (inventory ? '?filter_properties=title' : '');
     const query: Json = {
       page_size: 100,
       sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }],
     };
     if (since)
       query.filter = { timestamp: 'last_edited_time', last_edited_time: { on_or_after: since } };
-    for await (const row of this.pages((cursor) =>
-      this.request(
-        `data_sources/${this.dataSourceId}/query`,
-        'POST',
-        cursor ? { ...query, start_cursor: cursor } : query,
-      ),
-    )) {
+    for await (const row of this.queryRows(path, query)) {
       if (row.object === 'data_source' || row.object === 'database') continue;
       if (row.object !== 'page')
         throw new Error('Unrecognized result from Notion data source query');
-      yield { id: idOf(row.id), last_edited_time: editTime(row.last_edited_time) };
+      if (row.in_trash === true || row.archived === true || row.is_archived === true) continue;
+      const id = idOf(row.id);
+      yield {
+        id,
+        last_edited_time: editTime(row.last_edited_time),
+        ...(!inventory && row.properties
+          ? {
+              properties_hash: propertiesHash(
+                await this.completeRelations(id, object(row.properties)),
+              ),
+            }
+          : {}),
+      };
     }
   }
 
-  private async pageMetadata(id: string): Promise<Json> {
-    const page = await this.request(`pages/${id}`);
-    const parent = object(page.parent);
-    if (
-      idOf(page.id) !== id ||
-      parent.type !== 'data_source_id' ||
-      idOf(parent.data_source_id) !== this.dataSourceId
-    ) {
-      throw new Error('Page is outside the configured data source');
+  /** Restart a capped query with immutable, overlapping created-time windows. */
+  private async *queryRows(path: string, query: Json): AsyncGenerator<Json> {
+    const read = (body: Json, cursor: string | null) =>
+      this.request(path, 'POST', cursor ? { ...body, start_cursor: cursor } : body);
+    try {
+      yield* this.pages((cursor) => read(query, cursor));
+      return;
+    } catch (error) {
+      if (!(error instanceof QueryLimitError)) throw error;
     }
-    editTime(page.last_edited_time);
-    return page;
-  }
-
-  async getPage(pageId: string): Promise<PageSnapshot> {
-    const id = normalizeId(pageId);
-    const schema = await this.currentSchema();
-    const page = await this.pageMetadata(id);
-    const blocks: Block[] = [];
-    const media: MediaAsset[] = [];
-    const visited = new Set([id]);
-    const walk = async (parent: string, top: boolean) => {
-      let position = 0;
-      for await (const raw of this.pages((cursor) => {
-        const query = new URLSearchParams({ page_size: '100' });
-        if (cursor) query.set('start_cursor', cursor);
-        return this.request(`blocks/${parent}/children?${query}`);
-      })) {
-        const blockId = idOf(raw.id);
-        if (visited.has(blockId)) throw new Error('Duplicate block in Notion block tree');
-        visited.add(blockId);
-        const { block, asset } = mapBlock(raw, id, top ? null : parent, position++);
-        blocks.push(block);
-        if (asset) media.push(asset);
-        // Keep references at their local position, and index descendants only at their owner.
-        const syncedCopy = raw.type === 'synced_block' && block.rich_metadata.synced_from != null;
-        if (
-          raw.has_children === true &&
-          raw.type !== 'child_page' &&
-          raw.type !== 'child_database' &&
-          !syncedCopy
-        ) {
-          await walk(blockId, false);
-        }
+    let lower: string | undefined;
+    let boundaryIds = new Set<string>();
+    for (;;) {
+      let capped = false;
+      let lastCreated: string | undefined;
+      let finalIds = new Set<string>();
+      const body: Json = {
+        ...query,
+        sorts: [{ timestamp: 'created_time', direction: 'ascending' }],
+      };
+      if (lower) {
+        const window = { timestamp: 'created_time', created_time: { on_or_after: lower } };
+        body.filter = query.filter ? { and: [query.filter, window] } : window;
       }
-    };
-    if (!(page.in_trash || page.archived)) await walk(id, true);
-    return mapPage(
-      page,
-      this.dataSourceId,
-      schema,
-      blocks,
-      media,
-      new Date(this.now()).toISOString(),
-    );
+      for await (const row of this.pages(
+        (cursor) => read(body, cursor),
+        () => {
+          capped = true;
+        },
+      )) {
+        const time = editTime(row.created_time);
+        const id = idOf(row.id);
+        if (lastCreated !== time) finalIds = new Set();
+        lastCreated = time;
+        finalIds.add(id);
+        if (time !== lower || !boundaryIds.has(id)) yield row;
+      }
+      if (!capped) return;
+      if (!lastCreated || lastCreated === lower) {
+        throw new Error(
+          'Incomplete Notion inventory: the per-query cap shares one created_time; narrow the data source',
+        );
+      }
+      lower = lastCreated;
+      boundaryIds = finalIds;
+    }
   }
 
-  private async properties(fields: PageFields): Promise<Json> {
+  private async pageMetadata(
+    id: string,
+    sourceHint?: string,
+  ): Promise<{ page: Json; owner: string }> {
+    let page: Json;
+    try {
+      page = await this.request(`pages/${id}`);
+    } catch (error) {
+      if (error instanceof HttpError && [403, 404].includes(error.status)) {
+        if (error.status === 403) await this.validateSchema(sourceHint ?? this.dataSourceId);
+        throw new PageUnavailableError('Notion page inaccessible: HTTP ' + error.status, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    if (idOf(page.id) !== id) throw new Error('Notion returned an unexpected page ID');
+    const parent = object(page.parent);
+    const owner = parent.type === 'data_source_id' ? idOf(parent.data_source_id) : null;
+    if (!owner || !this.sources.has(owner))
+      throw new PageUnavailableError('Page is outside the configured data sources');
+    editTime(page.last_edited_time);
+    return { page, owner };
+  }
+
+  private async completeRelations(pageId: string, properties: Json): Promise<Json> {
+    const full = { ...properties };
+    for (const [name, raw] of Object.entries(properties)) {
+      const prop = object(raw);
+      if (prop.type !== 'relation' || prop.has_more !== true) continue;
+      if (typeof prop.id !== 'string' || !prop.id)
+        throw new Error('Missing Notion relation property ID');
+      // Notion returns its short property IDs URL-encoded, including slash and percent.
+      const propertyId = encodeURIComponent(decodeURIComponent(prop.id));
+      if (propertyId === '.' || propertyId === '..') throw new Error('Invalid Notion property ID');
+      const relation = [];
+      for await (const item of this.pages((cursor) => {
+        const qs = new URLSearchParams({ page_size: '100' });
+        if (cursor) qs.set('start_cursor', cursor);
+        return this.request(`pages/${pageId}/properties/${propertyId}?${qs}`);
+      })) {
+        if (item.type !== 'relation') throw new Error('Unexpected Notion relation property item');
+        relation.push({ id: idOf(object(item.relation).id) });
+      }
+      full[name] = { ...prop, relation, has_more: false };
+    }
+    return full;
+  }
+
+  async getPage(
+    pageId: string,
+    options: { previous?: PageSnapshot; sourceId?: string } = {},
+  ): Promise<PageSnapshot> {
+    const id = normalizeId(pageId);
+    const { page, owner } = await this.pageMetadata(
+      id,
+      options.sourceId ?? options.previous?.source.data_source_id,
+    );
+    // A registered database can be moved after startup. A cached column schema
+    // alone cannot authorize reading content beneath an optional root page.
+    if (this.rootId) await this.validateSchema(owner);
+    const schema = await this.currentSchema(owner);
+    const rawProperties = object(page.properties);
+    const archived = page.in_trash === true || page.archived === true || page.is_archived === true;
+    const observedProperties = archived
+      ? rawProperties
+      : await this.completeRelations(id, rawProperties);
+    page.properties = observedProperties;
+    const listingHash = propertiesHash(observedProperties);
+    const previous =
+      options.previous?.source.page_id === id &&
+      options.previous.source.data_source_id === owner &&
+      options.previous.source.status === 'active'
+        ? options.previous
+        : undefined;
+    const { blocks, media } = archived
+      ? { blocks: [], media: [] }
+      : await readPageTree(
+          id,
+          listingHash,
+          (parent) =>
+            this.pages((cursor) => {
+              const query = new URLSearchParams({ page_size: '100' });
+              if (cursor) query.set('start_cursor', cursor);
+              return this.request(`blocks/${parent}/children?${query}`);
+            }),
+          previous,
+        );
+    return {
+      ...mapPage(page, owner, schema, blocks, media, new Date(this.now()).toISOString()),
+      listing_properties_hash: listingHash,
+    };
+  }
+
+  private async properties(fields: PageFields, sourceId = this.dataSourceId): Promise<Json> {
     if (
       [fields.title, fields.kind, fields.scope, fields.tags].every((field) => field === undefined)
     )
       return {};
     try {
-      return toNotionProperties(fields, await this.currentSchema());
+      return toNotionProperties(fields, await this.currentSchema(sourceId));
     } catch (error) {
       throw new DefinitiveWriteError(
         error instanceof Error ? error.message : 'Invalid page properties',
@@ -454,7 +585,7 @@ export class NotionApiClient {
     if (
       current &&
       (normalizeId(current.source.page_id) !== id ||
-        normalizeId(current.source.data_source_id) !== this.dataSourceId)
+        !this.sources.has(normalizeId(current.source.data_source_id)))
     )
       throw new DefinitiveWriteError(
         'Snapshot does not belong to the requested page and data source',
@@ -466,7 +597,7 @@ export class NotionApiClient {
         ? undefined
         : planReconciliation(id, astFromBlocks(current!.blocks), desired);
     const additions = plan ? [] : prepareInsertion(desired, true);
-    const properties = await this.properties(fields);
+    const properties = await this.properties(fields, current?.source.data_source_id);
     // Native metadata writes can be skipped when the caller supplied the fresh guarded snapshot.
     if (current) {
       for (const [name, patch] of Object.entries(properties)) {

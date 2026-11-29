@@ -10,7 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const dataSource = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
-const readTools = ['kb_get_page', 'kb_search', 'kb_status', 'kb_sync'];
+const readTools = ['kb_get_neighbors', 'kb_get_page', 'kb_search', 'kb_status', 'kb_sync'];
 
 async function launch(t, writable) {
   const dir = await mkdtemp(join(tmpdir(), 'notion-mcp-'));
@@ -29,6 +29,9 @@ async function launch(t, writable) {
         NOTION_DATA_SOURCE_ID: dataSource,
         KB_CACHE_PATH: join(dir, 'nested', 'kb.sqlite'),
         KB_ENABLE_WRITES: String(writable),
+        KB_EXTRA_DATA_SOURCE_IDS: '',
+        KB_WEBHOOK_PORT: '',
+        KB_BACKGROUND_SYNC_INTERVAL_SECONDS: '',
       },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -74,7 +77,7 @@ function unpack(reply) {
   return JSON.parse(reply.result.content[0].text);
 }
 
-test('modern stdio discovery exposes four tools in read-only mode and rejects a direct write', async (t) => {
+test('modern stdio discovery exposes five tools in read-only mode and rejects a direct write', async (t) => {
   const { rpc } = await launch(t, false);
   const _meta = {
     'io.modelcontextprotocol/protocolVersion': '2026-07-28',
@@ -90,6 +93,12 @@ test('modern stdio discovery exposes four tools in read-only mode and rejects a 
   const status = unpack(await rpc('tools/call', { _meta, name: 'kb_status', arguments: {} }));
   assert.equal(status.writes_enabled, false);
   assert.equal(status.data_source_id, dataSource);
+  assert.deepEqual(
+    status.data_sources.map((source) => source.data_source_id),
+    [dataSource],
+  );
+  assert.equal(status.knowledge_edges, 0);
+  assert.equal(status.sync_jobs.queued, 0);
   const blocked = await rpc('tools/call', {
     _meta,
     name: 'kb_create_page',
@@ -98,7 +107,7 @@ test('modern stdio discovery exposes four tools in read-only mode and rejects a 
   assert.ok(blocked.error || blocked.result?.isError);
 });
 
-test('legacy stdio client negotiates and exercises all eight tools against native Notion payloads', async (t) => {
+test('legacy stdio client negotiates and exercises all nine tools against native Notion payloads', async (t) => {
   const { rpc, send } = await launch(t, true);
   const init = await rpc('initialize', {
     protocolVersion: '2025-11-25',
@@ -162,18 +171,24 @@ test('legacy stdio client negotiates and exercises all eight tools against nativ
   assert.equal(heading.block_type, 'heading_2');
   assert.equal(heading.last_edited_time, after.source.last_edited_time);
   assert.equal(heading.content_hash, after.source.content_hash);
+  const linked = randomUUID();
   const append = {
     page_id,
     target_block_id: heading.block_id,
     operation_id: randomUUID(),
     expected_content_hash: heading.content_hash,
-    markdown: 'sectionneedle',
+    markdown: 'sectionneedle @[Follow-up](notion://page/' + linked + ')',
   };
   const receipt = await call('kb_append_blocks', append);
   assert.equal(receipt.blocksInserted, 1);
   assert.deepEqual(await call('kb_append_blocks', append), receipt);
   const [sectionHit] = await call('kb_search', { query: 'sectionneedle' });
   assert.deepEqual(sectionHit.heading_path, ['Observations']);
+  const neighbors = await call('kb_get_neighbors', { page_id, depth: 2 });
+  const mention = neighbors.edges.find((edge) => edge.edge_type === 'inline_mention');
+  assert.equal(mention.to_page_id, linked);
+  assert.equal(mention.source_block_id, sectionHit.block_id);
+  assert.equal((await call('kb_status')).knowledge_edges, 1);
   const section = await call('kb_get_page', { page_id });
   const edit = {
     page_id,
@@ -193,6 +208,8 @@ test('legacy stdio client negotiates and exercises all eight tools against nativ
     operation_id: randomUUID(),
     expected_content_hash: beforeArchive.source.content_hash,
   };
+  const sweep = await call('kb_sync', { mode: 'tombstone_sweep', data_source_id: dataSource });
+  assert.equal(sweep.pagesArchivedTombstoned, 0);
   const archived = await call('kb_archive_page', archive);
   assert.deepEqual(await call('kb_archive_page', archive), archived);
   assert.deepEqual(await call('kb_search', { query: 'spectrogram' }), []);

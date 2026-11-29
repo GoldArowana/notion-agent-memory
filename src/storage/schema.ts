@@ -1,6 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { headingPaths, type IndexBlock } from '../notion/block-index.js';
 
+import { propertiesHash } from '../notion/block-mapper.js';
+import { graphSchema, backfillKnowledgeEdges } from './knowledge-graph.js';
+import { transaction } from './transaction.js';
+import { SYNC_JOBS_SCHEMA } from './sync-jobs.js';
+
 const migrations: (string | ((db: DatabaseSync) => void))[] = [
   `
   CREATE TABLE sources (
@@ -77,23 +82,37 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [
       for (const [id, path] of headingPaths(blocks)) update.run(JSON.stringify(path), id);
     }
   },
+  (db) => {
+    db.exec(`
+      CREATE TABLE data_sources (
+        data_source_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL CHECK(role IN ('sources','notes','entities','general')),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+        watermark_iso TEXT, watermark_page_ids_json TEXT NOT NULL DEFAULT '[]',
+        last_full_reconcile_at TEXT, schema_hash TEXT
+      ) STRICT;
+      CREATE INDEX sources_by_inventory ON sources(data_source_id,status,page_id);
+      ALTER TABLE sources ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE sources ADD COLUMN properties_hash TEXT NOT NULL DEFAULT '';
+      INSERT INTO data_sources(data_source_id,role,watermark_iso)
+        SELECT value,'sources',(SELECT value FROM sync_state WHERE key='last_synced_edited_time')
+        FROM sync_state WHERE key='data_source_id';
+      INSERT OR IGNORE INTO data_sources(data_source_id,role) SELECT DISTINCT data_source_id,'general' FROM sources;
+      UPDATE data_sources SET watermark_page_ids_json=(
+        SELECT json_group_array(page_id ORDER BY page_id) FROM sources
+        WHERE sources.data_source_id=data_sources.data_source_id AND last_edited_time=watermark_iso
+      );
+      DELETE FROM search_chunks WHERE page_id IN (SELECT page_id FROM sources WHERE status='archived');
+    `);
+    const update = db.prepare('UPDATE sources SET properties_hash=? WHERE page_id=?');
+    for (const row of db.prepare('SELECT page_id,raw_properties_json FROM sources').iterate()) {
+      update.run(propertiesHash(JSON.parse(String(row.raw_properties_json))), row.page_id!);
+    }
+    db.exec(graphSchema);
+    backfillKnowledgeEdges(db);
+    db.exec(SYNC_JOBS_SCHEMA);
+  },
 ];
-
-export function transaction<T>(
-  db: DatabaseSync,
-  work: () => T,
-  mode: 'read' | 'write' = 'write',
-): T {
-  db.exec(mode === 'write' ? 'BEGIN IMMEDIATE' : 'BEGIN');
-  try {
-    const result = work();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
-}
 
 // The SQLite file header carries our ASCII "KBV2" application ID.
 const applicationId = 0x4b425632;

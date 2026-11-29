@@ -452,3 +452,142 @@ test('an unchanged remote body refreshes the local index from the guarded snapsh
   assert.deepEqual(await service.updatePage(input), saved);
   assert.equal(calls.read, 1);
 });
+
+test('registered secondary pages use their own schema and cached reads continue while another page is syncing', async (t) => {
+  const secondary = randomUUID();
+  const { service, page, id, api, seed } = fixture(t, {
+    extraDataSourceIds: [secondary],
+    extraDataSourceRoles: { [secondary]: 'notes' },
+  });
+  page.source.data_source_id = secondary;
+  const other = snapshot('cached lookup');
+  seed(other);
+  const entered = Promise.withResolvers();
+  const proceed = Promise.withResolvers();
+  const read = api.getPage;
+  api.getPage = async (id, ...args) => {
+    entered.resolve();
+    await proceed.promise;
+    return read(id, ...args);
+  };
+  const sync = service.sync({ page_id: id });
+  await entered.promise;
+  try {
+    assert.equal((await service.getPage(other.source.page_id)).source.title, 'cached lookup');
+    assert.equal(service.search({ query: 'lookup' })[0].page_id, other.source.page_id);
+  } finally {
+    proceed.resolve();
+  }
+  await sync;
+  const schemas = [];
+  api.validateSchema = async (id) => {
+    schemas.push(id);
+  };
+  await service.updatePage({
+    operation_id: randomUUID(),
+    page_id: id,
+    title: 'Changed note',
+    expected_content_hash: page.source.content_hash,
+  });
+  assert.deepEqual(schemas, [secondary]);
+  assert.equal((await service.getPage(id)).source.title, 'Changed note');
+  assert.equal(
+    service.status().data_sources.find((row) => row.data_source_id === secondary).role,
+    'notes',
+  );
+});
+
+test('a second connection registering more sources cannot expand an already-open service view', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'kb-scoped-service-'));
+  const file = join(folder, 'shared.sqlite');
+  const a = new SqliteStore(file),
+    b = new SqliteStore(file);
+  t.after(() => {
+    a.close();
+    b.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const visible = snapshot('My primary');
+  const outside = snapshot('SecondaryOnlySearchNeedle');
+  const secondary = randomUUID();
+  outside.source.data_source_id = secondary;
+  outside.source.raw_properties = {
+    Related: { type: 'relation', relation: [{ id: visible.source.page_id }] },
+  };
+  const api = {
+    async getPage() {
+      return structuredClone(outside);
+    },
+    async validateSchema() {},
+  };
+  const narrow = new KnowledgeService(a, api, { dataSourceId, enableWrites: false });
+  const wide = new KnowledgeService(b, api, {
+    dataSourceId,
+    extraDataSourceIds: [secondary],
+    enableWrites: true,
+  });
+  b.upsertPage(visible);
+  b.upsertPage(outside);
+  assert.equal(wide.search({ query: 'SecondaryOnlySearchNeedle' }).length, 1);
+  assert.deepEqual(narrow.search({ query: 'SecondaryOnlySearchNeedle' }), []);
+  assert.equal(narrow.getNeighbors(visible.source.page_id).edges.length, 0);
+  assert.equal(wide.getNeighbors(visible.source.page_id).edges.length, 1);
+  await assert.rejects(narrow.getPage(outside.source.page_id), /outside/);
+
+  // A new foreground configuration revokes the extra source. A still-open wider
+  // process must not dispatch even a guarded mutation using a formerly valid token.
+  a.bind(dataSourceId);
+  let writes = 0;
+  api.updatePage = async () => {
+    writes++;
+    return { id: outside.source.page_id };
+  };
+  await assert.rejects(
+    wide.updatePage({
+      operation_id: randomUUID(),
+      page_id: outside.source.page_id,
+      expected_content_hash: outside.source.content_hash,
+      title: 'Should stay private',
+    }),
+    /outside/,
+  );
+  assert.equal(writes, 0);
+  assert.equal(wide.status().knowledge_edges, 0);
+});
+
+test('a slow foreground fetch cannot overwrite a newer cache snapshot committed before its reply', async (t) => {
+  const { service, id, page, api, seed } = fixture(t);
+  const newer = structuredClone(page);
+  newer.source.title = 'Synced after the read began';
+  newer.source.content_hash = canonicalHash(newer.source.title);
+  api.getPage = async () => {
+    seed(newer);
+    return structuredClone(page);
+  };
+  assert.equal((await service.getPage(id)).source.title, newer.source.title);
+  assert.equal(service.search({ query: 'began' })[0].page_id, id);
+});
+
+test('remote write receipt survives a newer snapshot winning the post-write cache refresh', async (t) => {
+  const { service, id, page, api, calls, seed } = fixture(t);
+  seed(page);
+  const read = api.getPage;
+  const winner = structuredClone(page);
+  winner.source.title = 'Newer concurrent edit';
+  winner.source.content_hash = canonicalHash(winner.source.title);
+  api.getPage = async (key) => {
+    if (calls.update) seed(winner);
+    return read(key);
+  };
+  const input = {
+    page_id: id,
+    operation_id: randomUUID(),
+    expected_content_hash: page.source.content_hash,
+    title: 'Earlier mutation',
+  };
+  const saved = await service.updatePage(input);
+  assert.equal(saved.cache_refreshed, false);
+  assert.deepEqual(await service.updatePage(input), saved);
+  assert.equal((await service.getPage(id)).source.title, winner.source.title);
+  assert.equal(calls.update, 1);
+});

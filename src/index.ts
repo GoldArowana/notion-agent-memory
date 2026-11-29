@@ -1,28 +1,89 @@
 #!/usr/bin/env node
-import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { createServer, type Server } from 'node:http';
+import { once } from 'node:events';
+import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { loadConfig } from './config.js';
 import { createMcpServer } from './mcp/server.js';
 import { NotionApiClient } from './notion/api-client.js';
 import { KnowledgeService } from './service/knowledge-service.js';
 import { SqliteStore } from './storage/sqlite-store.js';
+import { SyncScheduler, runSyncJob } from './sync/scheduler.js';
+import { createWebhookHandler, verificationTokenFile } from './sync/webhook-receiver.js';
 
-function main() {
+function report(error: unknown) {
+  console.error(error instanceof Error ? error.message : 'Knowledge server error');
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const standalone = args.length === 1 && args[0] === '--sync-worker';
+  if (args.length && !standalone) throw new Error('Usage: notion-memory-mcp [--sync-worker]');
   const config = loadConfig();
+  if (standalone && !config.webhookPort && !config.intervalSeconds)
+    throw new Error(
+      '--sync-worker requires KB_WEBHOOK_PORT or KB_BACKGROUND_SYNC_INTERVAL_SECONDS',
+    );
+
   const store = new SqliteStore(config.cachePath);
+  process.once('exit', () => store.close());
+  const service = new KnowledgeService(store, new NotionApiClient(config), config);
+  const scheduler = new SyncScheduler({
+    jobs: store.jobs,
+    dataSources: () => store.dataSources(),
+    runJob: (job) => runSyncJob(service.syncEngine, job),
+    intervalSeconds: config.intervalSeconds,
+    onError: report,
+  });
+  let http: Server | undefined;
+  let stdio: StdioServerHandle | undefined;
+  let closing: Promise<void> | undefined;
+  function close() {
+    return (closing ??= (async () => {
+      const listenerClosed = http?.listening
+        ? new Promise<void>((resolve, reject) =>
+            http!.close((err) => (err ? reject(err) : resolve())),
+          )
+        : undefined;
+      await Promise.all([listenerClosed, scheduler.stop(), stdio?.close()]);
+    })());
+  }
+  const shutdown = () => {
+    void close().catch((error: unknown) => {
+      report(error);
+      process.exitCode = 1;
+    });
+  };
+
   try {
-    const api = new NotionApiClient(config);
-    const service = new KnowledgeService(store, api, config);
-    serveStdio(() => createMcpServer(service, config.enableWrites));
-    process.once('exit', () => store.close());
+    if (config.webhookPort) {
+      const handler = createWebhookHandler({
+        jobs: store.jobs,
+        dataSourceIds: [config.dataSourceId, ...config.extraDataSourceIds],
+        sourceForPage: (id) => store.pageFingerprint(id)?.data_source_id ?? null,
+        onJobsQueued: () => scheduler.wake(),
+        ...(config.webhookSecret ? { secret: config.webhookSecret } : {}),
+        ...(config.verificationFile
+          ? { onVerificationToken: verificationTokenFile(config.verificationFile) }
+          : {}),
+      });
+      http = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, handler);
+      http.listen(config.webhookPort, '127.0.0.1');
+      await once(http, 'listening');
+    }
+    if (config.webhookPort || config.intervalSeconds > 0) scheduler.start();
+    if (!standalone) {
+      stdio = serveStdio(() => createMcpServer(service, config.enableWrites));
+      process.stdin.once('end', shutdown);
+    }
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
   } catch (error) {
-    store.close();
+    await close();
     throw error;
   }
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : 'Cannot start knowledge server');
+main().catch((error: unknown) => {
+  report(error);
   process.exitCode = 1;
-}
+});

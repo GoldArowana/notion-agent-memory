@@ -10,13 +10,12 @@ import type {
 } from '../domain/types.js';
 import { astFromBlocks, nodeFromNative } from '../notion/ast.js';
 import { renderMarkdown } from '../notion/markdown-codec.js';
+import { isPageUnavailable } from '../notion/api-client.js';
 import type { ReconcileStats } from '../notion/block-reconciler.js';
-import type { SqliteStore } from '../storage/sqlite-store.js';
+import type { DataSourceRole, SqliteStore } from '../storage/sqlite-store.js';
+import { SyncEngine, type SyncApi, type SyncInput } from '../sync/sync-engine.js';
 
-export interface KnowledgeApi {
-  validateSchema(): Promise<void>;
-  listPages(since: string | null): AsyncIterable<{ id: string; last_edited_time: string }>;
-  getPage(id: string): Promise<PageSnapshot>;
+export interface KnowledgeApi extends SyncApi {
   createPage(fields: PageFields & { title: string }): Promise<{ id: string }>;
   updatePage(
     id: string,
@@ -33,6 +32,8 @@ export interface KnowledgeApi {
 
 interface ServiceOptions {
   dataSourceId: string;
+  extraDataSourceIds?: readonly string[];
+  extraDataSourceRoles?: Readonly<Record<string, DataSourceRole>>;
   rootId?: string;
   enableWrites: boolean;
 }
@@ -44,8 +45,6 @@ interface WriteResult extends Partial<ReconcileStats> {
   page_id: string;
   cache_refreshed: boolean;
 }
-
-const WATERMARK = 'last_synced_edited_time';
 
 function hasExpiredMedia(page: PageSnapshot): boolean {
   return (
@@ -145,9 +144,10 @@ function validateContent(fields: PageFields): void {
   }
 }
 
-/** A single service instance coordinates mutations and cache refreshes for one bound data source. */
+/** Page mutation and sync share the same per-page gate. Local index reads need no network gate. */
 export class KnowledgeService {
-  private tail: Promise<void> = Promise.resolve();
+  readonly syncEngine: SyncEngine;
+  private readonly creating = new Map<string, Promise<unknown>>();
   private readonly dataSourceId: string;
 
   constructor(
@@ -156,82 +156,94 @@ export class KnowledgeService {
     private readonly options: ServiceOptions,
   ) {
     this.dataSourceId = normalizeId(options.dataSourceId);
-    this.store.bind(this.dataSourceId);
+    const extraIds = (options.extraDataSourceIds ?? []).map(normalizeId);
+    this.store.bind(this.dataSourceId, extraIds, options.extraDataSourceRoles);
+    this.syncEngine = new SyncEngine(store, api);
   }
 
-  private serialize<T>(task: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(task);
-    this.tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+  // A create has no page ID until Notion acknowledges it. Serialize only identical
+  // operation IDs so concurrent retries consult the ledger after the first result.
+  private async serializeCreate<T>(operationId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.creating.get(operationId) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    this.creating.set(operationId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.creating.get(operationId) === run) this.creating.delete(operationId);
+    }
   }
 
   status() {
+    const dataSources = this.store.dataSources();
     return {
       data_source_id: this.dataSourceId,
       root_id: this.options.rootId ?? null,
       writes_enabled: this.options.enableWrites,
       counts: this.store.stats(),
-      last_synced_edited_time: this.store.getState(WATERMARK),
+      last_synced_edited_time:
+        dataSources.find((source) => source.data_source_id === this.dataSourceId)?.watermark_iso ??
+        null,
+      data_sources: dataSources,
+      sync_jobs: this.store.jobs.counts(),
+      knowledge_edges: this.store.graph.count(),
     };
   }
 
-  private async fetchBoundPage(id: string) {
-    const page = await this.api.getPage(id);
+  private async fetchBoundPage(id: string, revision: string | null) {
+    const cached = this.store.pageFingerprint(id);
+    let page: PageSnapshot;
+    try {
+      page = await this.api.getPage(id, cached ? { sourceId: cached.data_source_id } : {});
+    } catch (error) {
+      if (isPageUnavailable(error)) this.store.commitSyncRead(id, revision, null);
+      throw error;
+    }
     if (
       normalizeId(page.source.page_id) !== id ||
-      normalizeId(page.source.data_source_id) !== this.dataSourceId
+      !this.store.isSourceActive(page.source.data_source_id)
     ) {
       throw new Error('Page is outside the bound data source');
     }
     return page;
   }
 
-  sync({ force_full = false }: { force_full?: boolean } = {}) {
-    return this.serialize(async () => {
-      await this.api.validateSchema();
-      const previous = this.store.getState(WATERMARK);
-      const since = force_full ? null : previous;
-      const seen = new Set<string>();
-      let watermark = previous;
-      for await (const entry of this.api.listPages(since)) {
-        const id = normalizeId(entry.id);
-        const edited = new Date(entry.last_edited_time).toISOString();
-        if (!watermark || edited > watermark) watermark = edited;
-        // A page may reappear after being edited between cursor requests. Fetch it again
-        // before advancing the watermark beyond that edit.
-        this.store.upsertPage(await this.fetchBoundPage(id));
-        seen.add(id);
-      }
-      const archived = since === null ? this.store.archiveMissing(seen) : 0;
-      if (watermark !== null) this.store.setState(WATERMARK, watermark);
-      return {
-        mode: since === null ? 'full' : 'incremental',
-        indexed: seen.size,
-        archived,
-        last_synced_edited_time: watermark,
-      };
-    });
+  sync(input: SyncInput = {}) {
+    return this.syncEngine.sync(input);
+  }
+
+  getNeighbors(pageId: string, depth: 1 | 2 = 1) {
+    return this.store.graph.neighbors(normalizeId(pageId), depth);
   }
 
   search(input: SearchInput) {
     return this.store.search(input);
   }
 
+  private usableCachedPage(id: string) {
+    const page = this.store.getPage(id);
+    if (page?.source.status === 'archived')
+      throw new Error('Page is archived or no longer accessible');
+    return page && !hasExpiredMedia(page) ? page : null;
+  }
+
   async getPage(pageId: string) {
     const id = normalizeId(pageId);
-    const cached = this.store.getPage(id);
-    if (cached && !hasExpiredMedia(cached)) return describePage(cached);
-    return this.serialize(async () => {
-      const existing = this.store.getPage(id);
-      if (existing && !hasExpiredMedia(existing)) return describePage(existing);
-      const page = await this.fetchBoundPage(id);
+    const cached = this.usableCachedPage(id);
+    if (cached) return describePage(cached);
+    return this.syncEngine.withPage(id, async () => {
+      const existing = this.usableCachedPage(id);
+      if (existing) return describePage(existing);
+      const revision = this.store.pageRevision(id);
+      const page = await this.fetchBoundPage(id, revision);
       if (hasExpiredMedia(page))
         throw new Error('Notion returned an expired media URL. Retry the page read.');
-      this.store.upsertPage(page);
-      return describePage(this.store.getPage(id)!);
+      const archived = page.source.status === 'archived';
+      this.store.commitSyncRead(id, revision, archived ? null : page);
+      const latest = this.usableCachedPage(id);
+      if (latest) return describePage(latest);
+      if (archived) throw new Error('Page is archived or no longer accessible');
+      throw new Error('The cached page changed during refresh. Retry the page read.');
     });
   }
 
@@ -281,13 +293,16 @@ export class KnowledgeService {
     return this.write('archive', { ...input, page_id: id }, () => this.api.archivePage(id));
   }
 
-  private async preflight(id: string, input: UpdateInput | ArchiveInput) {
+  private async preflight(id: string, input: UpdateInput | ArchiveInput, revision: string | null) {
     if (!input.expected_last_edited_time && !input.expected_content_hash) {
       throw new DefinitiveWriteError('Provide expected_last_edited_time or expected_content_hash');
     }
-    const page = await this.fetchBoundPage(id);
+    const page = await this.fetchBoundPage(id, revision);
     const { source } = page;
-    if (source.status !== 'active') throw new DefinitiveWriteError('Page is archived');
+    if (source.status !== 'active') {
+      this.store.commitSyncRead(id, revision, null);
+      throw new DefinitiveWriteError('Page is archived');
+    }
     if (
       input.expected_last_edited_time &&
       Date.parse(source.last_edited_time) !== Date.parse(input.expected_last_edited_time)
@@ -313,8 +328,8 @@ export class KnowledgeService {
     if (!this.options.enableWrites) throw new Error('Writes are disabled');
     const operationId = normalizeId(input.operation_id);
     const target = 'page_id' in input ? input.page_id : null;
-    const hash = canonicalHash({ action, ...input, operation_id: operationId });
-    return this.serialize(async () => {
+    const hash = canonicalHash({ ...input, action, operation_id: operationId });
+    const execute = async () => {
       const { fresh, operation } = this.store.claimOperation(
         operationId,
         hash,
@@ -337,9 +352,16 @@ export class KnowledgeService {
         });
       };
       let current: PageSnapshot | undefined;
+      let guardedRevision: string | null = null;
       try {
-        await this.api.validateSchema();
-        if ('page_id' in input) current = await this.preflight(input.page_id, input);
+        if ('page_id' in input) {
+          guardedRevision = this.store.pageRevision(input.page_id);
+          current = await this.preflight(input.page_id, input, guardedRevision);
+        }
+        const owner = current?.source.data_source_id ?? this.dataSourceId;
+        await this.api.validateSchema(owner);
+        if (!this.store.isSourceActive(owner))
+          throw new DefinitiveWriteError('Page is outside the active data sources');
       } catch (error) {
         // A transient read failure happened before any mutation was dispatched.
         if (error instanceof DefinitiveWriteError) recordFailure(error);
@@ -374,14 +396,26 @@ export class KnowledgeService {
         ...telemetry,
       };
       try {
-        if (action === 'archive') this.store.markArchived(id);
-        else this.store.upsertPage(confirmedSnapshot ?? (await this.fetchBoundPage(id)));
+        const refresh = async () => {
+          if (action === 'archive')
+            return this.store.commitSyncRead(id, guardedRevision, null).applied;
+          if (confirmedSnapshot)
+            return this.store.commitSyncRead(id, guardedRevision, confirmedSnapshot).applied;
+          const revision = this.store.pageRevision(id);
+          const page = await this.fetchBoundPage(id, revision);
+          return this.store.commitSyncRead(id, revision, page).applied;
+        };
+        result.cache_refreshed =
+          action === 'create' ? await this.syncEngine.withPage(id, refresh) : await refresh();
       } catch {
         // The remote operation has succeeded. Cache repair must never replay a mutation.
         result.cache_refreshed = false;
       }
       this.store.settleOperation(operationId, 'completed', result, id);
       return result;
-    });
+    };
+    return target === null
+      ? this.serializeCreate(operationId, execute)
+      : this.syncEngine.withPage(target, execute);
   }
 }

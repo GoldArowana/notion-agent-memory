@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NotionApiClient } from '../dist/notion/api-client.js';
-import { DefinitiveWriteError, UncertainWriteError } from '../dist/domain/types.js';
+import { NotionApiClient, isPageUnavailable } from '../dist/notion/api-client.js';
+import { canonicalHash, DefinitiveWriteError, UncertainWriteError } from '../dist/domain/types.js';
 
 const uuid = (n) => '00000000-0000-4000-8000-' + n.toString(16).padStart(12, '0');
 const dataSource = uuid(1);
@@ -131,12 +131,16 @@ test('incremental queries keep inclusive timestamps, sorting, cursors; incomplet
     if (body.start_cursor)
       return {
         ...list([]),
-        request_status: { type: 'incomplete', incomplete_reason: 'query_result_limit_reached' },
+        request_status: { type: 'incomplete', incomplete_reason: 'unknown_incomplete_reason' },
       };
     return list([page], 'cursor1');
   });
   const rows = client.listPages(edited);
-  assert.deepEqual((await rows.next()).value, { id: pageId, last_edited_time: edited });
+  assert.deepEqual((await rows.next()).value, {
+    id: pageId,
+    last_edited_time: edited,
+    properties_hash: canonicalHash(page.properties),
+  });
   await assert.rejects(rows.next(), /incomplete/);
   for (const { body } of calls.filter((c) => c.path === query)) {
     assert.deepEqual(body.filter, {
@@ -455,4 +459,234 @@ test('a guarded unchanged Markdown body returns the zero-mutation receipt withou
   assert.equal(result.noChanges, true);
   assert.equal(result.telemetry.blocksUnchanged, 1);
   assert.equal(calls.length, reads);
+});
+
+test('secondary-source inventory is paginated metadata only; full reads and updates resolve the actual owner', async () => {
+  const extra = uuid(95);
+  const extraSchema = {
+    id: extra,
+    properties: { Title: { id: 'title', type: 'title', title: {} } },
+  };
+  const moved = {
+    ...page,
+    parent: { type: 'data_source_id', data_source_id: extra },
+    properties: { Title: { type: 'title', title: rich('Moved') } },
+  };
+  const { client, calls } = fixture(
+    ({ path, method }) => {
+      if (path === 'data_sources/' + extra) return extraSchema;
+      if (path.endsWith('/query')) return list([moved]);
+      if (path === 'pages/' + pageId && method === 'GET') return moved;
+      if (path === 'pages/' + pageId && method === 'PATCH') return moved;
+      if (path.endsWith('/children')) return list([]);
+      assert.fail(path);
+    },
+    { extraDataSourceIds: [extra] },
+  );
+  assert.equal(await client.validateSchema(extra), canonicalHash(extraSchema.properties));
+  const inventory = await Array.fromAsync(client.listPages(null, extra, true));
+  assert.deepEqual(inventory, [{ id: pageId, last_edited_time: edited }]);
+  assert.equal(calls.at(-1).qs.get('filter_properties'), 'title');
+  assert.equal(calls.at(-1).body.page_size, 100);
+  assert.equal(
+    calls.some((c) => c.path.includes('/children')),
+    false,
+  );
+  const snapshot = await client.getPage(pageId, { sourceId: dataSource });
+  assert.equal(snapshot.source.data_source_id, extra);
+  assert.equal(snapshot.source.title, 'Moved');
+  await client.updatePage(pageId, { title: 'Renamed' }, snapshot);
+  assert.deepEqual(Object.keys(calls.at(-1).body.properties), ['Title']);
+});
+
+test('truncated relation columns hydrate across property pages using the encoded ID and retain the listing fingerprint', async () => {
+  const props = {
+    ...page.properties,
+    Related: { id: '%5C%2F', type: 'relation', has_more: true, relation: [{ id: uuid(91) }] },
+  };
+  const related = (n) => ({
+    object: 'property_item',
+    id: '%5C%2F',
+    type: 'relation',
+    relation: { id: uuid(n) },
+  });
+  let tail = 92;
+  const { client, calls } = fixture(({ path, qs }) => {
+    if (path === query) return list([{ ...page, properties: props }]);
+    if (path.startsWith('data_sources/')) return schema;
+    if (path === `pages/${pageId}`) return { ...page, properties: props };
+    if (path === `pages/${pageId}/properties/%5C%2F`)
+      return qs.has('start_cursor') ? list([related(tail)]) : list([related(91)], 'cursor2');
+    if (path.endsWith('/children')) return list([]);
+    assert.fail(path);
+  });
+  const snap = await client.getPage(pageId);
+  assert.equal(snap.listing_properties_hash, canonicalHash(snap.source.raw_properties));
+  assert.deepEqual(snap.source.raw_properties.Related.relation, [
+    { id: uuid(91) },
+    { id: uuid(92) },
+  ]);
+  assert.equal(snap.source.raw_properties.Related.has_more, false);
+  assert.equal(calls.filter((c) => c.path.includes('/properties/')).length, 2);
+  calls.length = 0;
+  assert.equal(
+    (await Array.fromAsync(client.listPages(null)))[0].properties_hash,
+    snap.listing_properties_hash,
+  );
+  tail = 93;
+  assert.notEqual(
+    (await Array.fromAsync(client.listPages(null)))[0].properties_hash,
+    snap.listing_properties_hash,
+  );
+  assert.ok(calls.every((c) => !c.path.startsWith('blocks/')));
+  calls.length = 0;
+  await Array.fromAsync(client.listPages(null, dataSource, true));
+  assert.ok(calls.every((c) => !c.path.includes('/properties/')));
+});
+
+test('incremental traversal reuses unchanged container siblings and full/targeted reads rescan their descendants', async () => {
+  const a = uuid(30),
+    b = uuid(31);
+  let next = false;
+  const stamp = '2026-01-02T08:01:00.000Z';
+  const { client, calls } = fixture(({ path }) => {
+    if (path.startsWith('data_sources/')) return schema;
+    if (path.startsWith('pages/')) return { ...page, last_edited_time: next ? stamp : edited };
+    if (path === `blocks/${pageId}/children`)
+      return list([
+        {
+          ...block(30, 'toggle', { rich_text: rich('A') }, true),
+          last_edited_time: next ? stamp : edited,
+        },
+        block(31, 'toggle', { rich_text: rich('B') }, true),
+      ]);
+    if (path === `blocks/${a}/children`)
+      return list([block(32, 'paragraph', { rich_text: rich(next ? 'new' : 'old') })]);
+    if (path === `blocks/${b}/children`)
+      return list([
+        block(33, 'audio', {
+          type: 'external',
+          external: { url: 'https://example.org/audio' },
+          caption: rich('clip'),
+        }),
+      ]);
+    assert.fail(path);
+  });
+  const previous = await client.getPage(pageId);
+  calls.length = 0;
+  next = true;
+  const current = await client.getPage(pageId, { previous });
+  assert.equal(current.blocks.find((block) => block.block_id === uuid(32)).plain_text, 'new');
+  assert.deepEqual(current.media_assets, previous.media_assets);
+  assert.equal(calls.filter((c) => c.path === `blocks/${b}/children`).length, 0);
+  assert.equal(calls.filter((c) => c.path === `blocks/${a}/children`).length, 1);
+  await client.getPage(pageId);
+  assert.equal(calls.filter((c) => c.path === `blocks/${b}/children`).length, 1);
+});
+
+test('a verified page-level absence differs from a lost integration, block permissions, or mismatched page reply', async () => {
+  const pagePath = 'pages/' + pageId;
+  for (const [deny, expected] of [
+    ['missing', true],
+    ['page-forbidden', true],
+    ['global-forbidden', false],
+    ['child', false],
+    ['identity', false],
+  ]) {
+    const { client } = fixture(({ path }) => {
+      if (deny === 'global-forbidden') return new Response('', { status: 403 });
+      if (path === pagePath) {
+        if (deny === 'missing' || deny === 'page-forbidden')
+          return new Response('', { status: deny === 'missing' ? 404 : 403 });
+        return deny === 'identity' ? { ...page, id: uuid(88) } : page;
+      }
+      if (path.startsWith('data_sources/')) return schema;
+      return new Response('', { status: 404 });
+    });
+    await assert.rejects(client.getPage(pageId), (e) => isPageUnavailable(e) === expected);
+  }
+});
+
+test('root-scoped access rechecks a moved database before exposing pages or an inventory', async () => {
+  const root = uuid(70);
+  let moved = false;
+  const { client, calls } = fixture(
+    ({ path }) => {
+      if (path === 'data_sources/' + dataSource)
+        return {
+          ...schema,
+          database_parent: { type: 'page_id', page_id: moved ? uuid(71) : root },
+        };
+      if (path.startsWith('pages/')) return page;
+      return list([]);
+    },
+    { rootId: root },
+  );
+  await client.validateSchema();
+  moved = true;
+  await assert.rejects(client.getPage(pageId), /root page/);
+  await assert.rejects(Array.fromAsync(client.listPages(null)), /root page/);
+  assert.equal(
+    calls.some((call) => call.path.endsWith('/children') || call.path.endsWith('/query')),
+    false,
+  );
+});
+
+test('capped inventories restart in immutable creation windows and deduplicate the shared boundary', async () => {
+  const second = '2026-01-02T08:01:00.000Z',
+    third = '2026-01-02T08:02:00.000Z';
+  const make = (n, time) => ({ ...page, id: uuid(n), created_time: time });
+  const capped = (results) => ({
+    ...list(results),
+    request_status: { type: 'incomplete', incomplete_reason: 'query_result_limit_reached' },
+  });
+  const { client, calls } = fixture(({ path, body }) => {
+    if (path !== query) return schema;
+    if (body.sorts[0].timestamp === 'last_edited_time') return capped([make(80, edited)]);
+    if (!body.filter) return capped([make(80, edited), make(81, second)]);
+    assert.equal(body.filter.created_time.on_or_after, second);
+    return list([make(81, second), make(82, third)]);
+  });
+  assert.deepEqual(
+    (await Array.fromAsync(client.listPages(null, dataSource, true))).map((v) => v.id),
+    [uuid(80), uuid(81), uuid(82)],
+  );
+  assert.equal(calls.filter((c) => c.path === query).length, 3);
+});
+
+test('a moved descendant conflicting with a reused branch repairs itself with one full read', async () => {
+  const a = uuid(40),
+    b = uuid(41),
+    child = uuid(43);
+  let moved = false;
+  const { client, calls } = fixture(({ path }) => {
+    if (path.startsWith('data_sources/')) return schema;
+    if (path.startsWith('pages/')) return page;
+    if (path === `blocks/${pageId}/children`)
+      return list([
+        block(40, 'toggle', { rich_text: rich('A') }, true),
+        {
+          ...block(41, 'toggle', { rich_text: rich('B') }, true),
+          last_edited_time: moved ? '2026-01-02T08:05:00.000Z' : edited,
+        },
+      ]);
+    if (path === `blocks/${a}/children`)
+      return list(
+        moved
+          ? [block(42, 'divider', {})]
+          : [block(42, 'divider', {}), block(43, 'paragraph', { rich_text: rich('moved') })],
+      );
+    if (path === `blocks/${b}/children`)
+      return list(
+        moved ? [block(43, 'paragraph', { rich_text: rich('moved') })] : [block(44, 'divider', {})],
+      );
+    assert.fail(path);
+  });
+  const before = await client.getPage(pageId);
+  calls.length = 0;
+  moved = true;
+  const after = await client.getPage(pageId, { previous: before });
+  assert.equal(after.blocks.find((r) => r.block_id === child).parent_block_id, b);
+  assert.equal(after.blocks.filter((r) => r.block_id === child).length, 1);
+  assert.equal(calls.filter((c) => c.path === `blocks/${pageId}/children`).length, 2);
 });
