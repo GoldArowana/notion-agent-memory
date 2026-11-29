@@ -321,23 +321,28 @@ export class NotionApiClient {
     };
     if (since)
       query.filter = { timestamp: 'last_edited_time', last_edited_time: { on_or_after: since } };
+    // A capped edit-time query restarts in creation order. Compare observations
+    // across both passes and their overlapping windows without retaining page bodies.
+    const versions = new Map<string, string>();
     for await (const row of this.queryRows(path, query)) {
       if (row.object === 'data_source' || row.object === 'database') continue;
       if (row.object !== 'page')
         throw new Error('Unrecognized result from Notion data source query');
       if (row.in_trash === true || row.archived === true || row.is_archived === true) continue;
       const id = idOf(row.id);
-      yield {
-        id,
-        last_edited_time: editTime(row.last_edited_time),
-        ...(!inventory && row.properties
-          ? {
-              properties_hash: propertiesHash(
-                await this.completeRelations(id, object(row.properties)),
-              ),
-            }
-          : {}),
-      };
+      const last_edited_time = editTime(row.last_edited_time);
+      const hash =
+        !inventory && row.properties
+          ? propertiesHash(await this.completeRelations(id, object(row.properties)))
+          : undefined;
+      // A projected inventory only needs membership. Without a usable properties
+      // snapshot an incremental listing cannot prove an equal-timestamp row is unchanged.
+      if (inventory || hash !== undefined) {
+        const version = inventory ? '' : last_edited_time + '/' + hash;
+        if (versions.get(id) === version) continue;
+        versions.set(id, version);
+      }
+      yield { id, last_edited_time, ...(hash !== undefined ? { properties_hash: hash } : {}) };
     }
   }
 
@@ -352,11 +357,9 @@ export class NotionApiClient {
       if (!(error instanceof QueryLimitError)) throw error;
     }
     let lower: string | undefined;
-    let boundaryIds = new Set<string>();
     for (;;) {
       let capped = false;
       let lastCreated: string | undefined;
-      let finalIds = new Set<string>();
       const body: Json = {
         ...query,
         sorts: [{ timestamp: 'created_time', direction: 'ascending' }],
@@ -371,12 +374,8 @@ export class NotionApiClient {
           capped = true;
         },
       )) {
-        const time = editTime(row.created_time);
-        const id = idOf(row.id);
-        if (lastCreated !== time) finalIds = new Set();
-        lastCreated = time;
-        finalIds.add(id);
-        if (time !== lower || !boundaryIds.has(id)) yield row;
+        lastCreated = editTime(row.created_time);
+        yield row;
       }
       if (!capped) return;
       if (!lastCreated || lastCreated === lower) {
@@ -385,7 +384,6 @@ export class NotionApiClient {
         );
       }
       lower = lastCreated;
-      boundaryIds = finalIds;
     }
   }
 

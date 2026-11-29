@@ -632,26 +632,49 @@ test('root-scoped access rechecks a moved database before exposing pages or an i
   );
 });
 
-test('capped inventories restart in immutable creation windows and deduplicate the shared boundary', async () => {
-  const second = '2026-01-02T08:01:00.000Z',
-    third = '2026-01-02T08:02:00.000Z';
-  const make = (n, time) => ({ ...page, id: uuid(n), created_time: time });
+test('late query caps deduplicate overlapping passes but preserve changes with identical edit times', async () => {
+  const t2 = '2026-01-02T08:01:00.000Z',
+    t3 = '2026-01-02T08:02:00.000Z';
+  const make = (n, created, label) => ({
+    ...page,
+    id: uuid(n),
+    created_time: created,
+    properties: { Name: { id: 'title', type: 'title', title: rich(label) } },
+  });
+  const a = make(80, edited, 'a'),
+    b = make(81, t2, 'b'),
+    c = make(82, t2, 'c'),
+    d = make(83, t3, 'd');
+  const b2 = make(81, t2, 'changed on restart'),
+    c2 = make(82, t2, 'changed at boundary');
   const capped = (results) => ({
     ...list(results),
     request_status: { type: 'incomplete', incomplete_reason: 'query_result_limit_reached' },
   });
-  const { client, calls } = fixture(({ path, body }) => {
-    if (path !== query) return schema;
-    if (body.sorts[0].timestamp === 'last_edited_time') return capped([make(80, edited)]);
-    if (!body.filter) return capped([make(80, edited), make(81, second)]);
-    assert.equal(body.filter.created_time.on_or_after, second);
-    return list([make(81, second), make(82, third)]);
-  });
-  assert.deepEqual(
-    (await Array.fromAsync(client.listPages(null, dataSource, true))).map((v) => v.id),
-    [uuid(80), uuid(81), uuid(82)],
-  );
-  assert.equal(calls.filter((c) => c.path === query).length, 3);
+  for (const inventory of [false, true]) {
+    const { client, calls } = fixture(({ path, qs, body }) => {
+      if (path === `data_sources/${dataSource}`) return schema;
+      assert.equal(path, query, 'metadata queries must not fetch page properties or blocks');
+      assert.equal(qs.has('filter_properties'), inventory);
+      if (body.sorts[0].timestamp === 'last_edited_time')
+        return body.start_cursor ? capped([c]) : list([a, b], 'more');
+      if (!body.filter) return capped([a, b2, c]);
+      assert.equal(body.filter.created_time.on_or_after, t2);
+      return list([b2, c2, d]);
+    });
+    const rows = await Array.fromAsync(client.listPages(null, dataSource, inventory));
+    assert.deepEqual(
+      rows.map((r) => r.id),
+      (inventory ? [a, b, c, d] : [a, b, b2, c, c2, d]).map((r) => r.id),
+    );
+    assert.deepEqual(
+      rows.map((r) => r.properties_hash),
+      inventory
+        ? Array(4).fill(undefined)
+        : [a, b, b2, c, c2, d].map((r) => canonicalHash(r.properties)),
+    );
+    assert.equal(calls.filter((call) => call.path === query).length, 4);
+  }
 });
 
 test('a moved descendant conflicting with a reused branch repairs itself with one full read', async () => {
