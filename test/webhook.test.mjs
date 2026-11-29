@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -151,29 +153,65 @@ test('unsigned setup can save one candidate token but cannot install a signing k
   assert.equal((await configured.send(token, null)).status, 401);
 });
 
-test('unknown paths, malformed bodies and oversized chunked requests leave the queue alone', async (t) => {
+test('unknown paths and malformed bodies leave the queue alone', async (t) => {
   const h = await receiver(t);
   assert.equal((await fetch(h.url, { method: 'GET' })).status, 405);
   assert.equal((await fetch(h.url + '/else', { method: 'POST', body: '{}' })).status, 404);
   assert.equal((await h.send('{oops')).status, 400);
   assert.equal((await h.send(Buffer.from([0xff]))).status, 400);
-  const body = 'x'.repeat(1024 * 1024 + 1);
-  assert.equal((await h.send(body)).status, 413);
-  const chunkStatus = await new Promise((resolve, reject) => {
-    const req = request(
-      h.url,
-      { method: 'POST', headers: { 'x-notion-signature': signature(body) } },
-      (res) => {
-        res.resume();
-        resolve(res.statusCode);
-      },
-    );
-    req.on('error', reject);
-    req.write(body.slice(0, 5000));
-    req.end(body.slice(5000));
-  });
+  assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM sync_webhook_events').get().n, 0);
+});
+
+test('oversized fixed-length and chunked uploads deliver an empty 413 while data is still in flight', async (t) => {
+  const h = await receiver(t);
+  const body = Buffer.alloc(2 * 1024 * 1024 + 1, 120);
+  const mac = signature(body);
+  const chunked = () =>
+    new Promise((resolve, reject) => {
+      const req = request(
+        h.url,
+        { method: 'POST', headers: { 'x-notion-signature': mac } },
+        (res) => {
+          res.on('error', reject);
+          res.once('end', () => resolve(res.statusCode));
+          res.resume();
+        },
+      );
+      req.on('error', reject);
+      req.write(body.subarray(0, 5000));
+      req.end(body.subarray(5000));
+    });
+  const [fixedStatus, chunkStatus] = await Promise.all([h.send(body, mac), chunked()]);
+  assert.deepEqual(fixedStatus, { status: 413, body: '' });
   assert.equal(chunkStatus, 413);
   assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM sync_webhook_events').get().n, 0);
+});
+
+test('rejecting an unfinished upload closes it within the grace period without waiting for the sender', async (t) => {
+  const h = await receiver(t);
+  const socket = createConnection({ host: '127.0.0.1', port: Number(new URL(h.url).port) });
+  const signal = AbortSignal.timeout(5000);
+  try {
+    await once(socket, 'connect', { signal });
+    let response = '';
+    socket.on('data', (chunk) => {
+      response += chunk.toString('ascii');
+    });
+    const end = once(socket, 'end', { signal });
+    socket.write(
+      'POST /webhooks/notion HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\nX-Notion-Signature: ' +
+        signature('') +
+        '\r\n\r\n',
+    );
+    // Deliberately do not send the promised bytes or signal EOF.
+    await end;
+    assert.match(response, /^HTTP\/1\.1 413 /);
+    assert.match(response, /\r\nContent-Length: 0\r\n/i);
+    assert.ok(response.endsWith('\r\n\r\n'));
+    assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM sync_jobs').get().n, 0);
+  } finally {
+    socket.destroy();
+  }
 });
 
 test('a failed inbox transaction is retried with the same event ID and no premature acknowledgement', async (t) => {

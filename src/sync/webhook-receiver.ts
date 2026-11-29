@@ -1,10 +1,11 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
-import type { IncomingMessage, RequestListener } from 'node:http';
+import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import { normalizeId, NOTION_ID_PATTERN } from '../domain/types.js';
 import type { JobInput, SyncJobs } from '../storage/sync-jobs.js';
 
 const maxBodyBytes = 1024 * 1024;
+const rejectDrainMs = 1_000;
 const events = new Set([
   'page.created',
   'page.content_updated',
@@ -50,7 +51,7 @@ async function readBody(request: IncomingMessage): Promise<Buffer> {
   if (Number(request.headers['content-length']) > maxBodyBytes) throw new HttpError(413);
   const chunks: Buffer[] = [];
   let size = 0;
-  // Keep the socket open long enough to return HTTP 413 even for a chunked request.
+  // The error response owns the remaining input when a streaming upload crosses the limit.
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer: Buffer = chunk;
     size += buffer.length;
@@ -58,6 +59,30 @@ async function readBody(request: IncomingMessage): Promise<Buffer> {
     chunks.push(buffer);
   }
   return Buffer.concat(chunks, size);
+}
+
+function rejectRequest(request: IncomingMessage, response: ServerResponse, status: number) {
+  response.writeHead(status, { Connection: 'close', 'Content-Length': 0 });
+  if (request.complete || request.destroyed) {
+    response.end();
+    return;
+  }
+  // Closing a socket with unread upload bytes can reset TCP before the client sees
+  // the response. Send the complete HTTP response headers now, discard incoming
+  // bytes without buffering, and allow only a short grace period before closing.
+  response.flushHeaders();
+  const timer = setTimeout(finish, rejectDrainMs).unref();
+  function finish() {
+    clearTimeout(timer);
+    request.off('end', finish);
+    request.off('close', finish);
+    response.off('close', finish);
+    response.end();
+  }
+  request.once('end', finish);
+  request.once('close', finish);
+  response.once('close', finish);
+  request.resume();
 }
 
 function validSignature(secret: string, raw: Buffer, header: string | undefined): boolean {
@@ -154,7 +179,7 @@ export function createWebhookHandler(options: WebhookOptions): RequestListener {
       response.writeHead(await receive(request)).end();
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 503;
-      response.writeHead(status, { Connection: 'close' }).end();
+      rejectRequest(request, response, status);
     }
   };
 }
