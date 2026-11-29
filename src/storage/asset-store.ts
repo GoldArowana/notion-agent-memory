@@ -3,6 +3,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { NOTION_ID_PATTERN, normalizeId, type MediaAsset, type Modality } from '../domain/types.js';
 import { assetLocationIdentity } from '../notion/block-mapper.js';
 import { transaction } from './transaction.js';
+import type { PerceptionStore } from './perception-store.js';
 import type { SyncJobs } from './sync-jobs.js';
 
 export interface NewBlob {
@@ -28,6 +29,7 @@ export interface StoredAsset extends MediaAsset {
   updated_at: string;
   binding_version: string;
   mirror_eligible: number;
+  ai_revision: number | null;
 }
 export interface AssetAttachment {
   block_id: string;
@@ -77,6 +79,7 @@ export class AssetStore {
     private readonly db: DatabaseSync,
     private readonly jobs: SyncJobs,
     private readonly mirrorExternalMedia: boolean,
+    private readonly perception: PerceptionStore,
   ) {}
   private stmt(sql: string) {
     let prepared = this.statements.get(sql);
@@ -145,6 +148,13 @@ export class AssetStore {
     ).get(normalizeId(id));
     return (row as unknown as LocalAsset) ?? null;
   }
+  listLocal(pageId: string): LocalAsset[] {
+    return this.stmt(
+      `SELECT l.*,NULL AS block_id,b.mime_type,b.byte_size FROM local_asset_ingests l JOIN asset_blobs b ON b.sha256=l.blob_sha256
+      WHERE l.page_id=? AND l.page_id IN (${visiblePage}) ORDER BY l.asset_id`,
+    ).all(normalizeId(pageId)) as unknown as LocalAsset[];
+  }
+
   saveLocal(input: LocalInput, onSaved?: () => void): LocalAsset {
     const id = normalizeId(input.asset_id),
       pageId = normalizeId(input.page_id);
@@ -250,22 +260,26 @@ export class AssetStore {
     );
   }
   bindBlob(asset: StoredAsset, blob: AssetBlob, uri: string): boolean {
-    return (
-      this.stmt(
-        `UPDATE media_assets SET blob_sha256=?,sha256=?,persistent_uri=?,mime_type=?,byte_size=?,
-      processing_status=CASE WHEN processing_status IN ('indexed','pending_ai') THEN processing_status ELSE 'mirrored' END,
-      last_error=NULL,updated_at=? WHERE ${current}`,
-      ).run(
-        blob.sha256,
-        blob.sha256,
-        uri,
-        blob.mime_type,
-        blob.byte_size,
-        new Date().toISOString(),
-        asset.asset_id,
-        asset.binding_version,
-      ).changes === 1
-    );
+    return transaction(this.db, () => {
+      const analysis = asset.modality !== 'file';
+      const changed =
+        this.stmt(
+          `UPDATE media_assets SET blob_sha256=?,sha256=?,persistent_uri=?,mime_type=?,byte_size=?,
+          processing_status=?,ai_revision=NULL,last_error=NULL,updated_at=? WHERE ${current}`,
+        ).run(
+          blob.sha256,
+          blob.sha256,
+          uri,
+          blob.mime_type,
+          blob.byte_size,
+          analysis ? 'pending_ai' : 'mirrored',
+          new Date().toISOString(),
+          asset.asset_id,
+          asset.binding_version,
+        ).changes === 1;
+      if (changed && analysis) this.jobs.enqueueAnalysisInTransaction(asset.block_id, true);
+      return changed;
+    });
   }
 
   /** Called inside page indexing. Preserve enrichment only for the same media content. */
@@ -307,6 +321,7 @@ export class AssetStore {
       mirror_attempts: same?.mirror_attempts ?? 0,
       last_error: same?.last_error ?? null,
       ai_metadata_json: same?.ai_metadata_json ?? '{}',
+      ai_revision: same?.ai_revision ?? null,
       updated_at: now,
       binding_version:
         (!restored && same?.page_id === item.page_id ? same.binding_version : undefined) ??
@@ -329,7 +344,13 @@ export class AssetStore {
         byte_size: attachment.blob.byte_size,
         persistent_uri: attachment.persistent_uri,
         filename: attachment.filename ?? binding.filename,
-        processing_status: 'mirrored',
+        processing_status:
+          attachment.blob.sha256 === same?.blob_sha256
+            ? same.processing_status
+            : binding.modality === 'file'
+              ? 'mirrored'
+              : 'pending_ai',
+        ai_revision: attachment.blob.sha256 === same?.blob_sha256 ? same.ai_revision : null,
         last_error: null,
       });
     }
@@ -352,6 +373,7 @@ export class AssetStore {
       'mirror_attempts',
       'last_error',
       'ai_metadata_json',
+      'ai_revision',
       'updated_at',
       'binding_version',
       'mirror_eligible',
@@ -369,6 +391,25 @@ export class AssetStore {
       (restored || !same || same.page_id !== binding.page_id || !same.mirror_eligible)
     )
       this.jobs.enqueueMirrorInTransaction(binding.block_id, true);
+    const changedBinding =
+      restored || binding.blob_sha256 !== old?.blob_sha256 || old?.page_id !== binding.page_id;
+    if (
+      active &&
+      binding.blob_sha256 &&
+      binding.modality !== 'file' &&
+      (changedBinding || (binding.ai_revision !== null && this.perception.isStale(binding)))
+    ) {
+      if (binding.ai_revision === null || !this.perception.restoreInTransaction(binding)) {
+        this.stmt("UPDATE media_assets SET processing_status='pending_ai' WHERE asset_id=?").run(
+          binding.asset_id,
+        );
+        this.jobs.enqueueAnalysisInTransaction(binding.block_id, true);
+      }
+    } else if (!active || !binding.blob_sha256 || binding.modality === 'file') {
+      this.stmt(
+        "UPDATE sync_jobs SET status='completed',updated_at=? WHERE job_type='analyze_asset' AND target_id=? AND status='queued'",
+      ).run(now, binding.block_id);
+    }
     if (binding.blob_sha256 || !binding.mirror_eligible || !active)
       this.retireBlock(binding.block_id);
     return binding;
@@ -384,6 +425,7 @@ export class AssetStore {
         this.jobs.enqueueMirrorInTransaction(String(row.block_id), true);
     }
     this.retireUnneeded();
+    this.perception.restoreStaleInTransaction();
   }
 
   retireBlock(blockId: string): void {
@@ -396,14 +438,16 @@ export class AssetStore {
       'UPDATE media_assets SET binding_version=lower(hex(randomblob(16))) WHERE page_id=?',
     ).run(pageId);
     this.stmt(
-      "UPDATE sync_jobs SET status='completed',updated_at=? WHERE job_type='mirror_asset' AND status='queued' AND target_id IN(SELECT block_id FROM media_assets WHERE page_id=?)",
+      "UPDATE sync_jobs SET status='completed',updated_at=? WHERE job_type IN('mirror_asset','analyze_asset') AND status='queued' AND target_id IN(SELECT block_id FROM media_assets WHERE page_id=?)",
     ).run(new Date().toISOString(), pageId);
   }
   private retireUnneeded(): void {
     this.stmt(
-      `UPDATE sync_jobs SET status='completed',updated_at=? WHERE job_type='mirror_asset' AND status='queued'
+      `UPDATE sync_jobs SET status='completed',updated_at=? WHERE job_type IN ('mirror_asset','analyze_asset') AND status='queued'
       AND NOT EXISTS(SELECT 1 FROM media_assets m JOIN sources s USING(page_id) JOIN data_sources d USING(data_source_id)
-      WHERE m.block_id=sync_jobs.target_id AND s.status='active' AND d.enabled=1 AND m.blob_sha256 IS NULL AND m.mirror_eligible=1)`,
+      WHERE m.block_id=sync_jobs.target_id AND s.status='active' AND d.enabled=1 AND (
+        (sync_jobs.job_type='mirror_asset' AND m.blob_sha256 IS NULL AND m.mirror_eligible=1)
+        OR (sync_jobs.job_type='analyze_asset' AND m.blob_sha256 IS NOT NULL AND m.modality<>'file')))`,
     ).run(new Date().toISOString());
   }
 }

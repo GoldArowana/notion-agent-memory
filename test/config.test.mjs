@@ -7,6 +7,17 @@ import { loadConfig } from '../dist/config.js';
 const dataSourceId = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
 const env = { NOTION_TOKEN: 'test-token', NOTION_DATA_SOURCE_ID: dataSourceId };
 
+test('automatic Notion enrichment requires explicit configuration, independent of write access', () => {
+  assert.equal(loadConfig({ ...env, KB_ENABLE_WRITES: 'true' }).autoEnrichNotion, false);
+  const config = loadConfig({ ...env, KB_AUTO_ENRICH_NOTION: 'true' });
+  assert.equal(config.autoEnrichNotion, true);
+  assert.equal(config.enableWrites, false);
+  assert.throws(
+    () => loadConfig({ ...env, KB_AUTO_ENRICH_NOTION: 'yes' }),
+    /KB_AUTO_ENRICH_NOTION/,
+  );
+});
+
 test('local vault defaults, byte caps and explicit ingest roots use native paths', () => {
   const defaults = loadConfig(env);
   assert.equal(defaults.assetDir, join(dirname(defaults.cachePath), 'assets'));

@@ -1,5 +1,6 @@
 import type { Block, MediaAsset, PageSnapshot } from '../domain/types.js';
 import { mapBlock, propertiesHash } from './block-mapper.js';
+import { companionMediaId } from './companion-marker.js';
 
 class DuplicateBlockError extends Error {}
 
@@ -30,7 +31,7 @@ export async function readPageTree(
   function reuse(parentId: string) {
     for (const row of byParent.get(parentId) ?? []) {
       record(row, oldAssets.get(row.block_id));
-      reuse(row.block_id);
+      if (!companionMediaId(row.block_type, row.rich_metadata)) reuse(row.block_id);
     }
   }
   const walk = async (parent: string, top: boolean) => {
@@ -55,6 +56,7 @@ export async function readPageTree(
       const container =
         raw.has_children === true &&
         !['child_page', 'child_database'].includes(block.block_type) &&
+        !companionMediaId(block.block_type, block.rich_metadata) &&
         !syncedCopy;
       if (
         !same ||

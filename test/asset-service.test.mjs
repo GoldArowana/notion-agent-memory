@@ -155,7 +155,7 @@ test('stable external query URLs can attach and search captions; signed URLs rem
   assert.equal(attached.cache_refreshed, true);
   const doc = await service.getAsset({ block_id: attached.block_id });
   assert.equal(doc.sha256, attached.sha256);
-  assert.equal(doc.processing_status, 'mirrored');
+  assert.equal(doc.processing_status, 'pending_ai');
   assert.equal(service.search({ query: 'spectrogram' })[0].block_id, attached.block_id);
   assert.deepEqual(await service.ingestMedia(external), attached);
   const sensitive = await service.ingestMedia({

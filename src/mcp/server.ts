@@ -62,7 +62,7 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_status',
     {
       description:
-        'Show data sources and watermarks, queue depths, graph and index counts, vault bytes and pending media.',
+        'Show data sources, queue depths, graph and index counts, vault metrics and configured AI capabilities.',
       inputSchema: z.strictObject({}),
       annotations: { readOnlyHint: true },
     },
@@ -109,6 +109,37 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     async (input) => response(await service.mirrorAssets(input)),
   );
   server.registerTool(
+    'kb_analyze_assets',
+    {
+      description:
+        'Analyze a mirrored asset, one page, or due media jobs using the configured AI provider. Shared media reuse their extraction. Force requests may incur a new provider charge. Notion companion notes require write access.',
+      inputSchema: z.strictObject({
+        asset_id: assetId.exactOptional(),
+        page_id: id.exactOptional(),
+        force_reanalyze: z.boolean().exactOptional(),
+        writeback_to_notion: z.boolean().exactOptional(),
+      }),
+      annotations: { destructiveHint: false },
+    },
+    async (input) => response(await service.analyzeAssets(input)),
+  );
+  server.registerTool(
+    'kb_get_timeline_or_transcript',
+    {
+      description:
+        'Read cached media summary, chapters, OCR and transcript segments by one asset or block ID. Request a time range in milliseconds or a PDF page starting at 1.',
+      inputSchema: z.strictObject({
+        asset_id: assetId.exactOptional(),
+        block_id: id.exactOptional(),
+        start_ms: z.number().int().nonnegative().exactOptional(),
+        end_ms: z.number().int().nonnegative().exactOptional(),
+        page_number: z.number().int().positive().exactOptional(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => response(await service.getTimeline(input)),
+  );
+  server.registerTool(
     'kb_get_neighbors',
     {
       description:
@@ -125,7 +156,7 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_search',
     {
       description:
-        'Find indexed pages and blocks by text, captions, and transcripts. Results include the heading path, block type, exact Notion link and indexed page version for guarded edits.',
+        'Search page text, captions, image OCR, PDF pages and audio/video transcript windows. Hits include their Notion source, chunk kind, and applicable page or time range.',
       inputSchema: z.strictObject({
         query: z.string().trim().min(1),
         scope: z.string().exactOptional(),

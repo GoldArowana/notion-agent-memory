@@ -21,3 +21,18 @@ export function matchExpression(query: string): string | null {
   if (tokens.length > 1) clauses.unshift(quote(tokens.join(' ')));
   return clauses.join(' OR ');
 }
+
+/** Show original punctuation and case around a match even on a long OCR/PDF page. */
+export function matchedExcerpt(text: string, terms: readonly string[]): string {
+  if (text.length <= 400) return text;
+  const lower = text.toLowerCase();
+  let index = -1;
+  for (const term of terms) {
+    index = lower.indexOf(term);
+    if (index !== -1) break;
+  }
+  const start = Math.min(text.length - 400, Math.max(0, index - 100));
+  return (
+    (start ? '…' : '') + text.slice(start, start + 400) + (start + 400 < text.length ? '…' : '')
+  );
+}

@@ -3,6 +3,9 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { loadConfig } from './config.js';
+import { AnalysisService } from './ai/analysis-service.js';
+import { enrichNotionCompanion } from './ai/notion-enrichment.js';
+import { OpenAICompatibleProvider } from './ai/provider.js';
 import { AssetMirrorService } from './assets/mirror-service.js';
 import { LocalFsVault, S3CompatibleVault } from './assets/vault.js';
 import { createMcpServer } from './mcp/server.js';
@@ -39,12 +42,39 @@ async function main() {
     stageOptions: { maxBytes: config.maxBytes, ingestRoots: config.ingestRoots },
     mirrorExternal: config.mirrorExternalMedia,
   });
-  const service = new KnowledgeService(store, api, { ...config, assets });
+  const provider = new OpenAICompatibleProvider(config.ai);
+  const analysis = new AnalysisService({
+    store,
+    vault,
+    provider,
+    maxBytes: config.maxBytes,
+    enableWrites: config.enableWrites,
+    autoEnrichNotion: config.autoEnrichNotion,
+    ...(config.enableWrites
+      ? {
+          enrich: (asset, extraction, stillCurrent) =>
+            enrichNotionCompanion(
+              store.perception.companions,
+              api,
+              asset,
+              extraction,
+              stillCurrent,
+            ),
+        }
+      : {}),
+  });
+  const service = new KnowledgeService(store, api, { ...config, assets, analysis });
   const scheduler = new SyncScheduler({
     jobs: store.jobs,
     dataSources: () => store.dataSources(),
     runJob: (job) =>
-      runSyncJob(service.syncEngine, job, (id, claim) => assets.mirrorJob(id, claim)),
+      runSyncJob(
+        service.syncEngine,
+        job,
+        (id, claim) => assets.mirrorJob(id, claim),
+        (id, claim) => analysis.analyzeJob(id, claim),
+      ),
+    analysisCapabilities: provider.capabilities,
     intervalSeconds: config.intervalSeconds,
     onError: report,
   });

@@ -1,4 +1,9 @@
-import { runWithLease, type ClaimedJob, type SyncJobs } from '../storage/sync-jobs.js';
+import {
+  runWithLease,
+  type AnalysisCapabilities,
+  type ClaimedJob,
+  type SyncJobs,
+} from '../storage/sync-jobs.js';
 import type { SyncEngine } from './sync-engine.js';
 
 interface SchedulerOptions {
@@ -6,6 +11,7 @@ interface SchedulerOptions {
   dataSources: () => readonly { data_source_id: string; last_full_reconcile_at: string | null }[];
   runJob: (job: ClaimedJob) => Promise<unknown>;
   intervalSeconds?: number;
+  analysisCapabilities?: AnalysisCapabilities;
   onError?: (error: unknown) => void;
 }
 
@@ -13,7 +19,12 @@ export function runSyncJob(
   engine: SyncEngine,
   job: ClaimedJob,
   mirror?: (assetId: string, claim: ClaimedJob) => Promise<unknown>,
+  analyze?: (blockId: string, claim: ClaimedJob) => Promise<unknown>,
 ) {
+  if (job.job_type === 'analyze_asset') {
+    if (!analyze) throw new Error('AI perception is not configured for this worker');
+    return analyze(job.target_id, job);
+  }
   if (job.job_type === 'mirror_asset') {
     if (!mirror) throw new Error('Asset mirror is not configured for this worker');
     return mirror(job.target_id, job);
@@ -112,7 +123,7 @@ export class SyncScheduler {
       const periodicDelay = this.enqueueSweeps(Date.now());
       while (this.started && this.inflight.size < 3) {
         // Two slow media transfers or imports leave one lane for a page notification.
-        const job = jobs.claim(this.activeBulkJobs >= 2);
+        const job = jobs.claim(this.activeBulkJobs >= 2, this.options.analysisCapabilities);
         if (!job) break;
         const bulk = job.job_type !== 'sync_page';
         if (bulk) this.activeBulkJobs++;
@@ -130,7 +141,11 @@ export class SyncScheduler {
       // while a standalone webhook worker is idle; that process cannot call wake().
       const queueDelay =
         this.inflight.size < 3
-          ? Math.min(5000, jobs.nextDelayMs(this.activeBulkJobs >= 2) ?? Infinity)
+          ? Math.min(
+              5000,
+              jobs.nextDelayMs(this.activeBulkJobs >= 2, this.options.analysisCapabilities) ??
+                Infinity,
+            )
           : Infinity;
       this.schedule(Math.min(periodicDelay, queueDelay));
     } catch (error) {

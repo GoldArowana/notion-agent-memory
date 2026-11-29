@@ -1,4 +1,4 @@
-import { restoreV3MediaSchema } from './asset-migration-fixture.mjs';
+import { restoreV3MediaSchema, restoreV4PerceptionSchema } from './asset-migration-fixture.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -84,7 +84,7 @@ test('versioned WAL cache reopens across independent connections and rejects a n
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
   if (process.platform !== 'win32') {
     assert.equal(statSync(dirname(path)).mode & 0o077, 0);
     assert.equal(statSync(path).mode & 0o077, 0);
@@ -475,7 +475,7 @@ test('schema 3 migration preserves old enrichment and noncanonical asset handles
   db.prepare('UPDATE media_assets SET asset_id=? WHERE block_id=?').run(id(672), two.block_id);
   db.exec('PRAGMA user_version=3');
   store = new SqliteStore(file);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
   assert.equal(store.assets.metrics().totalBlobs, 0);
   assert.equal(store.assets.get('legacy-figure').transcript_or_ocr, 'legacy OCR');
   assert.equal(store.assets.get('legacy-figure').blob_sha256, null);
@@ -544,5 +544,200 @@ test('an interrupted mirror cannot bind across archive and restoration, and a lo
     assert.equal(restricted.assets.get(b.block_id), null);
   } finally {
     restricted.close();
+  }
+});
+
+test('v4 migration preserves verified bytes and old OCR and queues only active supported bindings', (t) => {
+  const { store, db, path } = openDisk(t);
+  const sha = 'c'.repeat(64);
+  const blob = store.assets.putBlob({
+    sha256: sha,
+    byte_size: 51,
+    mime_type: 'image/png',
+    storage_backend: 'local_fs',
+    storage_key: 'cas/c',
+    public_or_cdn_url: null,
+  });
+  const snapshot = page(44, ['caption', 'generic', 'pending']);
+  const refs = snapshot.blocks.map((b, i) =>
+    media(b, {
+      ...(i === 1 ? { modality: 'file' } : {}),
+      transcript_or_ocr: 'previous recognition',
+    }),
+  );
+  snapshot.media_assets = refs;
+  store.upsertPage(snapshot);
+  for (const ref of refs.slice(0, 2))
+    store.assets.bindBlob(store.assets.getByBlock(ref.block_id), blob, 'file:///vault/item');
+  const legacy = store.claimOperation(id(60), 'hash', 'update', snapshot.source.page_id);
+  assert.equal(legacy.fresh, true);
+  store.settleOperation(id(60), 'completed', { previousReceipt: true });
+  restoreV4PerceptionSchema(db);
+  db.exec(
+    "UPDATE media_assets SET processing_status=CASE WHEN modality='file' THEN 'pending_ai' ELSE 'mirrored' END WHERE blob_sha256 IS NOT NULL; PRAGMA user_version=4",
+  );
+  const rows = () => db.prepare('SELECT rowid FROM search_chunks ORDER BY rowid').all();
+  const oldRows = rows();
+  const second = new SqliteStore(path);
+  try {
+    assert.deepEqual(rows(), oldRows);
+    assert.equal(second.assets.getByBlock(refs[0].block_id).processing_status, 'pending_ai');
+    assert.equal(
+      second.assets.getByBlock(refs[0].block_id).transcript_or_ocr,
+      'previous recognition',
+    );
+    assert.equal(second.assets.getByBlock(refs[1].block_id).processing_status, 'mirrored');
+    assert.equal(second.assets.getByBlock(refs[2].block_id).processing_status, 'pending_mirror');
+    assert.deepEqual(
+      db
+        .prepare("SELECT target_id FROM sync_jobs WHERE job_type='analyze_asset'")
+        .all()
+        .map((r) => r.target_id),
+      [refs[0].block_id],
+    );
+    assert.equal(second.assets.getBlob(sha).storage_key, 'cas/c');
+    assert.equal(second.perception.get(sha), null);
+    assert.equal(second.perception.dispatchId(sha), null);
+    assert.equal(
+      second.claimOperation(id(60), 'hash', 'update', snapshot.source.page_id).operation.state,
+      'completed',
+    );
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally {
+    second.close();
+  }
+});
+
+test('perception retains dispatch uncertainty and binds only the current digest and active page generation', (t) => {
+  const { store, db, path } = openDisk(t),
+    other = new SqliteStore(path);
+  try {
+    const sha = 'b'.repeat(64);
+    const snapshot = page(46, ['architecture']);
+    snapshot.media_assets = [media(snapshot.blocks[0])];
+    store.upsertPage(snapshot);
+    const blob = store.assets.putBlob({
+      sha256: sha,
+      byte_size: 51,
+      mime_type: 'image/png',
+      storage_backend: 'local_fs',
+      storage_key: 'cas/b',
+      public_or_cdn_url: null,
+    });
+    const ref = () => store.assets.getByBlock(snapshot.blocks[0].block_id);
+    store.assets.bindBlob(ref(), blob, 'file:///vault/object');
+    const job = ref();
+    const result = {
+      modality: 'image',
+      provider_model: 'offline',
+      summary: 'a topology',
+      full_text: 'cacheneedle',
+      structured_segments: [],
+      extracted_tags: ['graph'],
+    };
+    assert.equal(store.perception.claim(sha, 'abandoned', Date.now()), true);
+    assert.equal(store.perception.beginDispatch(sha, 'abandoned', null), true);
+    assert.equal(other.perception.recoverableDispatchId(sha), null);
+    db.prepare('UPDATE blob_ai_leases SET expires_at=0').run();
+    assert.equal(other.perception.recoverableDispatchId(sha), 'abandoned');
+    assert.equal(other.perception.claim(sha, 'replacement', Date.now()), true);
+    assert.equal(other.perception.beginDispatch(sha, 'replacement', null), false);
+    assert.equal(store.perception.commit(job, 'abandoned', result), null);
+    assert.equal(other.perception.beginDispatch(sha, 'replacement', 'abandoned'), true);
+    db.exec(`CREATE TRIGGER reject_extraction_chunk BEFORE INSERT ON content_chunks
+        WHEN NEW.chunk_kind='image_vlm' BEGIN SELECT RAISE(ABORT,'chunk unavailable'); END`);
+    assert.throws(() => other.perception.commit(job, 'replacement', result), /chunk unavailable/);
+    assert.equal(store.perception.get(sha), null);
+    assert.equal(store.perception.dispatchId(sha), 'replacement');
+    assert.equal(ref().processing_status, 'pending_ai');
+    db.exec('DROP TRIGGER reject_extraction_chunk');
+    assert.equal(other.perception.commit(job, 'replacement', result), 1);
+    assert.equal(store.perception.dispatchId(sha), null);
+    assert.equal(store.perception.get(sha).revision, 1);
+    assert.equal(store.search({ query: 'cacheneedle' })[0].block_id, snapshot.blocks[0].block_id);
+    other.perception.release(sha, 'replacement');
+    store.markArchived(snapshot.source.page_id);
+    assert.equal(store.perception.applyCached(job), null);
+    assert.equal(store.search({ query: 'cacheneedle' }).length, 0);
+    store.upsertPage(snapshot);
+    assert.equal(store.assets.getByBlock(job.block_id).processing_status, 'indexed');
+    assert.equal(store.search({ query: 'cacheneedle' })[0].block_id, job.block_id);
+    const replacement = structuredClone(snapshot);
+    replacement.media_assets[0].original_url = 'https://files.example/new.png';
+    store.upsertPage(replacement);
+    assert.equal(store.search({ query: 'cacheneedle' }).length, 0);
+    assert.equal(store.assets.getByBlock(job.block_id).processing_status, 'pending_mirror');
+  } finally {
+    other.close();
+  }
+});
+
+test('a forced extraction updates visible siblings and removes obsolete hits before a broader reader refreshes', (t) => {
+  const { store: narrow, db, path } = openDisk(t);
+  const sha = 'a'.repeat(64);
+  narrow.bind(id(90));
+  const broad = new SqliteStore(path);
+  try {
+    broad.bind(id(90), [id(91)]);
+    const source = page(50, ['figure']),
+      secondary = page(51, ['figure'], { data_source_id: id(91) });
+    const blob = broad.assets.putBlob({
+      sha256: sha,
+      byte_size: 52,
+      mime_type: 'image/png',
+      storage_backend: 'local_fs',
+      storage_key: 'cas/a',
+      public_or_cdn_url: null,
+    });
+    for (const snapshot of [source, secondary]) {
+      snapshot.media_assets = [media(snapshot.blocks[0])];
+      broad.upsertPage(snapshot);
+      broad.assets.bindBlob(
+        broad.assets.getByBlock(snapshot.blocks[0].block_id),
+        blob,
+        'file:///vault/object',
+      );
+    }
+    const first = source.blocks[0].block_id,
+      second = secondary.blocks[0].block_id;
+    const result = (text) => ({
+      modality: 'image',
+      provider_model: 'fixture-vlm',
+      summary: text,
+      full_text: text,
+      structured_segments: [],
+      extracted_tags: [],
+    });
+    for (const [connection, token, word] of [
+      [broad, 'first', 'oldvisual'],
+      [narrow, 'forced', 'newvisual'],
+    ]) {
+      assert.equal(connection.perception.claim(sha, token, Date.now()), true);
+      assert.equal(connection.perception.beginDispatch(sha, token, null), true);
+      connection.perception.commit(connection.assets.getByBlock(first), token, result(word));
+      connection.perception.release(sha, token);
+      if (connection === broad) {
+        broad.perception.applyCached(broad.assets.getByBlock(second));
+        assert.equal(broad.search({ query: 'oldvisual' }).length, 2);
+      }
+    }
+    assert.equal(narrow.assets.getByBlock(second), null);
+    assert.equal(broad.search({ query: 'oldvisual' }).length, 0);
+    assert.equal(broad.search({ query: 'newvisual' }).length, 1);
+    broad.bind(id(90), [id(91)]);
+    assert.equal(broad.search({ query: 'newvisual' }).length, 2);
+    narrow.bind(id(90));
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM sync_jobs WHERE job_type='analyze_asset' AND status='queued' AND target_id=?",
+        )
+        .get(second).n,
+      0,
+    );
+    assert.equal(broad.search({ query: 'newvisual' }).length, 1);
+  } finally {
+    broad.close();
   }
 });

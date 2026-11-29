@@ -3,10 +3,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import { normalizeId } from '../domain/types.js';
 import { transaction } from './transaction.js';
 
-function tableSchema(name: 'sync_jobs' | 'sync_jobs_v4', mirrors: boolean): string {
+function tableSchema(name: 'sync_jobs' | 'sync_jobs_new', version: 3 | 4 | 5): string {
+  const types = ["'sync_page'", "'incremental_sweep'", "'tombstone_reconcile'"];
+  if (version >= 4) types.push("'mirror_asset'");
+  if (version >= 5) types.push("'analyze_asset'");
   return `CREATE TABLE ${name} (
     job_id TEXT PRIMARY KEY,
-    job_type TEXT NOT NULL CHECK(job_type IN ('sync_page','incremental_sweep','tombstone_reconcile'${mirrors ? ",'mirror_asset'" : ''})),
+    job_type TEXT NOT NULL CHECK(job_type IN (${types.join(',')})),
     target_id TEXT NOT NULL, priority INTEGER NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','dead_letter')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 5),
@@ -27,16 +30,18 @@ const indexes = `
 `;
 const inbox =
   'CREATE TABLE sync_webhook_events (event_id TEXT PRIMARY KEY, received_at TEXT NOT NULL) STRICT;';
-export const SYNC_JOBS_SCHEMA_V3 = tableSchema('sync_jobs', false) + indexes + inbox;
-export const SYNC_JOBS_SCHEMA = tableSchema('sync_jobs', true) + indexes + inbox;
+export const SYNC_JOBS_SCHEMA_V3 = tableSchema('sync_jobs', 3) + indexes + inbox;
+export const SYNC_JOBS_SCHEMA = tableSchema('sync_jobs', 5) + indexes + inbox;
 
 /** SQLite cannot amend a CHECK in place. The old and new job layouts have identical columns. */
-export function migrateMirrorJobs(db: DatabaseSync): void {
-  db.exec(tableSchema('sync_jobs_v4', true));
-  db.exec(`INSERT INTO sync_jobs_v4 SELECT * FROM sync_jobs;
-    DROP TABLE sync_jobs; ALTER TABLE sync_jobs_v4 RENAME TO sync_jobs;`);
+function migrateJobs(db: DatabaseSync, version: 4 | 5): void {
+  db.exec(tableSchema('sync_jobs_new', version));
+  db.exec(`INSERT INTO sync_jobs_new SELECT * FROM sync_jobs;
+    DROP TABLE sync_jobs; ALTER TABLE sync_jobs_new RENAME TO sync_jobs;`);
   db.exec(indexes);
 }
+export const migrateMirrorJobs = (db: DatabaseSync): void => migrateJobs(db, 4);
+export const migrateAnalysisJobs = (db: DatabaseSync): void => migrateJobs(db, 5);
 
 export const JOB_LEASE_MS = 60_000;
 const MAX_ATTEMPTS = 5;
@@ -45,9 +50,30 @@ const eligibleMirrorBlocks = `SELECT a.block_id FROM media_assets a JOIN sources
   JOIN active_data_sources d USING(data_source_id) WHERE ${mirrorPending}`;
 // Recovery operates on global job state. Another connection may still be authorized to run a job.
 const unfinishedMirror = `SELECT 1 FROM media_assets a JOIN sources s USING(page_id) WHERE ${mirrorPending}`;
+const analyzable = `s.status='active' AND a.blob_sha256 IS NOT NULL AND a.modality IN ('image','audio','video','pdf')`;
+// Indexed media can still have a leased job after cache commit and before optional enrichment / ACK.
+const unfinishedAnalysis = `SELECT 1 FROM media_assets a JOIN sources s USING(page_id) WHERE ${analyzable}`;
+
+export interface AnalysisCapabilities {
+  vision: boolean;
+  asr: boolean;
+}
+interface AnalysisFilter {
+  blockId?: string;
+  pageId?: string;
+  dueByMs?: number;
+}
+
+function supportedModalities(caps?: AnalysisCapabilities): string {
+  if (caps?.vision && caps.asr) return '1';
+  if (caps?.vision) return "a.modality IN ('image','pdf','video')";
+  if (caps?.asr) return "a.modality IN ('audio','video')";
+  return '0';
+}
 
 export interface JobInput {
-  job_type: 'sync_page' | 'incremental_sweep' | 'tombstone_reconcile' | 'mirror_asset';
+  job_type:
+    'sync_page' | 'incremental_sweep' | 'tombstone_reconcile' | 'mirror_asset' | 'analyze_asset';
   target_id: string;
   priority?: number;
   payload?: Record<string, unknown>;
@@ -94,6 +120,10 @@ export class SyncJobs {
     return this.upsert({ job_type: 'mirror_asset', target_id: blockId }, iso(this.now()), changed);
   }
 
+  enqueueAnalysisInTransaction(blockId: string, changed = false): string {
+    return this.upsert({ job_type: 'analyze_asset', target_id: blockId }, iso(this.now()), changed);
+  }
+
   /** A targeted manual retry may bypass its backoff, but never displaces the active worker. */
   requestMirror(blockId: string): string | null {
     const target = normalizeId(blockId);
@@ -129,7 +159,7 @@ export class SyncJobs {
 
   private upsert(input: JobInput, time: string, event: boolean): string {
     const target = normalizeId(input.target_id);
-    const payload = JSON.stringify(input.payload ?? {});
+    const payload = JSON.stringify(input.job_type === 'analyze_asset' ? {} : (input.payload ?? {}));
     const row = this.db
       .prepare(
         `
@@ -157,8 +187,63 @@ export class SyncJobs {
   }
 
   /** Allocate a new lease token and count an attempt in the same transaction as the claim. */
-  claim(onlyPages = false): ClaimedJob | null {
-    return this.claimMatching(onlyPages ? "AND job_type='sync_page'" : this.assetEligibility());
+  claim(onlyPages = false, capabilities?: AnalysisCapabilities): ClaimedJob | null {
+    return this.claimMatching(this.workerFilter(onlyPages, capabilities));
+  }
+
+  private workerFilter(onlyPages: boolean, capabilities?: AnalysisCapabilities): string {
+    if (onlyPages) return "AND job_type='sync_page'";
+    const allow = supportedModalities(capabilities) !== '0';
+    const analysis = allow
+      ? `AND (job_type<>'analyze_asset' OR EXISTS (${this.analysisQuery(capabilities)} AND a.block_id=sync_jobs.target_id))`
+      : "AND job_type<>'analyze_asset'";
+    return this.assetEligibility() + ' ' + analysis;
+  }
+
+  private analysisQuery(capabilities?: AnalysisCapabilities): string {
+    return `SELECT a.block_id FROM media_assets a JOIN sources s USING(page_id)
+      JOIN active_data_sources d USING(data_source_id) WHERE ${analyzable}
+      AND ${supportedModalities(capabilities)}`;
+  }
+
+  claimAnalysis(
+    capabilities: AnalysisCapabilities,
+    filter: AnalysisFilter = {},
+  ): ClaimedJob | null {
+    if (supportedModalities(capabilities) === '0') return null;
+    const ids: string[] = [];
+    let query = this.analysisQuery(capabilities);
+    if (filter.blockId !== undefined) {
+      query += ' AND a.block_id=?';
+      ids.push(normalizeId(filter.blockId));
+    }
+    if (filter.pageId !== undefined) {
+      query += ' AND a.page_id=?';
+      ids.push(normalizeId(filter.pageId));
+    }
+    return this.claimMatching(
+      `AND job_type='analyze_asset' AND EXISTS (${query} AND a.block_id=sync_jobs.target_id)`,
+      ids,
+      filter.dueByMs,
+    );
+  }
+
+  /** A foreground call can reuse a cached result or force analysis of an indexed asset.
+   * Reserve the job atomically. Never persist the caller's optional remote write authorization. */
+  claimTargetAnalysis(blockId: string, capabilities: AnalysisCapabilities): ClaimedJob | null {
+    if (supportedModalities(capabilities) === '0') return null;
+    const id = normalizeId(blockId);
+    return transaction(this.db, () => {
+      if (!this.db.prepare(this.analysisQuery(capabilities) + ' AND a.block_id=?').get(id))
+        return null;
+      const now = this.now();
+      this.recover(now);
+      const job = this.enqueueAnalysisInTransaction(id);
+      this.db
+        .prepare("UPDATE sync_jobs SET next_run_at=? WHERE job_id=? AND status='queued'")
+        .run(iso(now), job);
+      return this.leaseNext('AND job_id=?', [job], now, now);
+    });
   }
 
   claimMirror(blockId?: string, pageId?: string, dueByMs?: number): ClaimedJob | null {
@@ -191,37 +276,46 @@ export class SyncJobs {
   private claimMatching(filter: string, ids: string[] = [], dueByMs = Infinity): ClaimedJob | null {
     return transaction(this.db, () => {
       const now = this.now();
-      const time = iso(now);
       this.recover(now);
-      const row = this.db
-        .prepare(
-          `
+      return this.leaseNext(filter, ids, dueByMs, now);
+    });
+  }
+
+  private leaseNext(
+    filter: string,
+    ids: string[],
+    dueByMs: number,
+    now: number,
+  ): ClaimedJob | null {
+    const time = iso(now);
+    const row = this.db
+      .prepare(
+        `
         UPDATE sync_jobs SET status='running', attempts=attempts+1, updated_at=?,
           lease_token=?, lease_expires_at=? WHERE job_id=(
             SELECT job_id FROM sync_jobs WHERE status='queued' AND next_run_at<=? ${filter}
             ORDER BY priority DESC, next_run_at, created_at, job_id LIMIT 1)
         RETURNING job_id,job_type,target_id,priority,payload_json,attempts,lease_token
       `,
-        )
-        .get(
-          time,
-          randomUUID(),
-          iso(now + JOB_LEASE_MS),
-          iso(Math.min(dueByMs, now)),
-          ...ids,
-        ) as unknown as JobRow | undefined;
-      if (!row) return null;
-      const { job_id, job_type, target_id, priority, attempts, lease_token } = row;
-      return {
-        job_id,
-        job_type,
-        target_id,
-        priority,
-        attempts,
-        lease_token,
-        payload: JSON.parse(row.payload_json),
-      };
-    });
+      )
+      .get(
+        time,
+        randomUUID(),
+        iso(now + JOB_LEASE_MS),
+        iso(Math.min(dueByMs, now)),
+        ...ids,
+      ) as unknown as JobRow | undefined;
+    if (!row) return null;
+    const { job_id, job_type, target_id, priority, attempts, lease_token } = row;
+    return {
+      job_id,
+      job_type,
+      target_id,
+      priority,
+      attempts,
+      lease_token,
+      payload: JSON.parse(row.payload_json),
+    };
   }
 
   renew(job: Lease): boolean {
@@ -240,7 +334,8 @@ export class SyncJobs {
     const time = iso(this.now());
     // A newer notification may have arrived after the worker fetched the remote state.
     const followup = this.assetScope
-      ? `needs_followup AND (job_type<>'mirror_asset' OR EXISTS (${unfinishedMirror} AND a.block_id=sync_jobs.target_id))`
+      ? `needs_followup AND (job_type<>'mirror_asset' OR EXISTS (${unfinishedMirror} AND a.block_id=sync_jobs.target_id))
+         AND (job_type<>'analyze_asset' OR EXISTS (${unfinishedAnalysis} AND a.block_id=sync_jobs.target_id))`
       : 'needs_followup';
     return (
       this.db
@@ -275,7 +370,11 @@ export class SyncJobs {
       this.retry(
         row,
         now,
-        row.job_type === 'mirror_asset' ? 'Asset mirror failed' : message.slice(0, 512),
+        row.job_type === 'mirror_asset'
+          ? 'Asset mirror failed'
+          : row.job_type === 'analyze_asset'
+            ? 'Asset analysis failed'
+            : message.slice(0, 512),
       );
       return true;
     });
@@ -284,10 +383,16 @@ export class SyncJobs {
   private retry(row: JobRow, now: number, error: string): void {
     // A worker can commit the blob binding and crash before acknowledging its lease.
     // An already bound or removed attachment has no transfer left to retry.
+    const remaining =
+      row.job_type === 'mirror_asset'
+        ? unfinishedMirror
+        : row.job_type === 'analyze_asset'
+          ? unfinishedAnalysis
+          : null;
     if (
       this.assetScope &&
-      row.job_type === 'mirror_asset' &&
-      !this.db.prepare(unfinishedMirror + ' AND a.block_id=?').get(row.target_id)
+      remaining &&
+      !this.db.prepare(remaining + ' AND a.block_id=?').get(row.target_id)
     ) {
       this.db
         .prepare(
@@ -332,11 +437,11 @@ export class SyncJobs {
     return transaction(this.db, () => this.recover(this.now()));
   }
 
-  nextDelayMs(onlyPages = false): number | null {
+  nextDelayMs(onlyPages = false, capabilities?: AnalysisCapabilities): number | null {
     const row = this.db
       .prepare(
         `SELECT min(due) AS due FROM (
-      SELECT min(next_run_at) AS due FROM sync_jobs WHERE status='queued' ${onlyPages ? "AND job_type='sync_page'" : this.assetEligibility()}
+      SELECT min(next_run_at) AS due FROM sync_jobs WHERE status='queued' ${this.workerFilter(onlyPages, capabilities)}
       UNION ALL SELECT min(lease_expires_at) FROM sync_jobs WHERE status='running'
     )`,
       )

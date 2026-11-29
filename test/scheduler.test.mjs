@@ -17,7 +17,7 @@ function setup(t) {
     t.mock.timers.tick(ms);
     await immediate();
   }
-  return { jobs, tick };
+  return { db, jobs, tick };
 }
 
 test('wake drains at most three jobs, heartbeats active work, and shutdown leaves the rest durable', async (t) => {
@@ -184,6 +184,58 @@ test('worker dispatch targets one page or source and forwards the minimum revisi
     [{ mode: 'tombstone_sweep', data_source_id: id }, undefined],
     [{ page_id: id }, edited],
   ]);
+});
+
+test('only a capable scheduler spends attempts on mirrored media and analysis reserves a page-event lane', async (t) => {
+  const { db, jobs, tick } = setup(t);
+  const ds = randomUUID(),
+    page = randomUUID();
+  db.exec(`CREATE TABLE media_assets(block_id TEXT PRIMARY KEY,page_id TEXT,modality TEXT,blob_sha256 TEXT);
+    CREATE TABLE sources(page_id TEXT PRIMARY KEY,data_source_id TEXT,status TEXT);
+    CREATE TEMP TABLE active_data_sources(data_source_id TEXT PRIMARY KEY);`);
+  db.prepare('INSERT INTO active_data_sources VALUES(?)').run(ds);
+  db.prepare("INSERT INTO sources VALUES(?,?,'active')").run(page, ds);
+  for (const modality of ['image', 'pdf', 'video', 'audio']) {
+    const block = randomUUID();
+    db.prepare('INSERT INTO media_assets VALUES(?,?,?,?)').run(block, page, modality, 'digest');
+    jobs.enqueueAnalysisInTransaction(block);
+  }
+  const inactive = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    runJob: () => assert.fail('unconfigured worker consumed AI job'),
+  });
+  inactive.start();
+  await tick(10001);
+  await inactive.stop();
+  assert.deepEqual(jobs.counts(), { queued: 4, running: 0, dead_letter: 0 });
+  const gate = Promise.withResolvers(),
+    dispatched = [];
+  const sync = { sync: async ({ page_id }) => dispatched.push(page_id) };
+  const analyze = async (id, job) => {
+    assert.equal(job.target_id, id);
+    assert.ok(job.lease_token);
+    dispatched.push('analyze');
+    await gate.promise;
+  };
+  const scheduler = new SyncScheduler({
+    jobs,
+    dataSources: () => [],
+    analysisCapabilities: { vision: true, asr: false },
+    runJob: (job) => runSyncJob(sync, job, undefined, analyze),
+  });
+  scheduler.start();
+  await tick(1);
+  assert.deepEqual(dispatched, ['analyze', 'analyze']);
+  jobs.enqueue({ job_type: 'sync_page', target_id: page, priority: 100 });
+  scheduler.wake();
+  await tick(1);
+  assert.deepEqual(dispatched, ['analyze', 'analyze', page]);
+  gate.resolve();
+  await tick(1);
+  await tick(1);
+  await scheduler.stop();
+  assert.deepEqual(jobs.counts(), { queued: 1, running: 0, dead_letter: 0 });
 });
 
 test('a sleeping webhook worker notices externally queued mirrors and reserves a lane for page sync', async (t) => {

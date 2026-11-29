@@ -1,4 +1,5 @@
 import { normalizeId, type Block, type Modality } from '../domain/types.js';
+import { companionMediaId } from './companion-marker.js';
 
 export type Json = Record<string, unknown>;
 export interface AstAnnotations {
@@ -234,6 +235,7 @@ export function nodeFromNative(id: string | undefined, type: string, payload: un
   const base: Base = { children: [], ...(id ? { id: normalizeId(id) } : {}) };
   const color = data.color && data.color !== 'default' ? { color: string(data.color) } : {};
   const readonly = (): AstBlock => ({ ...base, type: 'readonly', original_type: type, raw: data });
+  if (companionMediaId(type, data)) return readonly();
   try {
     switch (type) {
       case 'paragraph':

@@ -4,6 +4,7 @@ import { headingPaths, type IndexBlock } from '../notion/block-index.js';
 import { propertiesHash } from '../notion/block-mapper.js';
 import { graphSchema, backfillKnowledgeEdges } from './knowledge-graph.js';
 import { transaction } from './transaction.js';
+import { migratePerception } from './perception-schema.js';
 import { migrateAssets } from './asset-schema.js';
 import { SYNC_JOBS_SCHEMA_V3, migrateMirrorJobs } from './sync-jobs.js';
 
@@ -117,6 +118,7 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [
     migrateMirrorJobs(db);
     migrateAssets(db);
   },
+  migratePerception,
 ];
 
 // The SQLite file header carries our ASCII "KBV2" application ID.

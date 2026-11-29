@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import {
   SYNC_JOBS_SCHEMA_V3,
   JOB_LEASE_MS,
   migrateMirrorJobs,
+  migrateAnalysisJobs,
   runWithLease,
 } from '../dist/storage/sync-jobs.js';
 
@@ -243,6 +245,119 @@ test('v4 preserves v3 leases, payloads, indexes and webhook receipts when adding
   assert.equal(jobs.claim().job_type, 'tombstone_reconcile');
 });
 
+test('v5 introduces analysis jobs without disturbing a live mirror lease or webhook deduplication', (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(SYNC_JOBS_SCHEMA_V3);
+  migrateMirrorJobs(db);
+  const jobs = new SyncJobs(db);
+  jobs.enqueueEvent('received', [{ job_type: 'mirror_asset', target_id: page }]);
+  const lease = jobs.claimMirror();
+  assert.throws(() => jobs.enqueueAnalysisInTransaction(page));
+  const rows = () => db.prepare('SELECT * FROM sync_jobs').all();
+  const before = rows();
+  db.exec('BEGIN IMMEDIATE');
+  migrateAnalysisJobs(db);
+  db.exec('COMMIT');
+  assert.deepEqual(rows(), before);
+  assert.equal(jobs.enqueueEvent('received', []), false);
+  assert.ok(jobs.complete(lease));
+  const id = jobs.enqueueAnalysisInTransaction(page, true);
+  assert.equal(jobs.claim(), null); // AI is opt-in.
+  assert.equal(db.prepare('SELECT attempts FROM sync_jobs WHERE job_id=?').get(id).attempts, 0);
+});
+
+test('AI claims respect active source, binding, modality and caller intent across workers', (t) => {
+  const first = setup(t).open();
+  const { db, jobs: seed } = first;
+  const other = randomUUID();
+  db.exec(`CREATE TEMP TABLE active_data_sources(data_source_id TEXT PRIMARY KEY);
+    CREATE TABLE sources(page_id TEXT PRIMARY KEY,data_source_id TEXT,status TEXT);
+    CREATE TABLE media_assets(block_id TEXT PRIMARY KEY,page_id TEXT,modality TEXT,blob_sha256 TEXT,
+      mirror_eligible INTEGER DEFAULT 0,hosting_type TEXT DEFAULT 'external',processing_status TEXT DEFAULT 'pending_ai');`);
+  db.prepare("INSERT INTO sources VALUES(?,?,'active'),(?,?,'active')").run(
+    page,
+    source,
+    other,
+    other,
+  );
+  db.prepare('INSERT INTO active_data_sources VALUES(?)').run(source);
+  let now = 100_000;
+  const jobs = new SyncJobs(db, () => now, { mirrorExternalMedia: true });
+  const enqueue = (modality, pageId = page, sha = 'digest') => {
+    const id = randomUUID();
+    db.prepare(
+      'INSERT INTO media_assets(block_id,page_id,modality,blob_sha256) VALUES(?,?,?,?)',
+    ).run(id, pageId, modality, sha);
+    jobs.enqueueAnalysisInTransaction(id);
+    return id;
+  };
+  const audio = enqueue('audio'),
+    image = enqueue('image'),
+    video = enqueue('video'),
+    pdf = enqueue('pdf');
+  const hidden = enqueue('image', other),
+    unbound = enqueue('image', page, null),
+    file = enqueue('file');
+  const state = (id) =>
+    db
+      .prepare(
+        'SELECT * FROM sync_jobs WHERE target_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1',
+      )
+      .get(id);
+  const vision = { vision: true, asr: false },
+    asr = { vision: false, asr: true };
+  assert.equal(jobs.claim(), null);
+  assert.equal(jobs.nextDelayMs(), null);
+  assert.equal(jobs.claimAnalysis({ vision: false, asr: false }), null);
+  for (const id of [audio, hidden, unbound, file]) {
+    assert.equal(jobs.claimTargetAnalysis(id, vision), null);
+    assert.equal(state(id).attempts, 0);
+  }
+  // Authorization to force inference or write to Notion is never a durable job setting.
+  seed.enqueueEvent('caller', [
+    {
+      job_type: 'analyze_asset',
+      target_id: image,
+      payload: { force_reanalyze: true, writeback_to_notion: true },
+    },
+  ]);
+  assert.equal(state(image).payload_json, '{}');
+  const img = jobs.claimTargetAnalysis(image, vision);
+  assert.equal(img.target_id, image);
+  assert.deepEqual(img.payload, {});
+  assert.equal(jobs.claimTargetAnalysis(image, vision), null);
+  assert.ok(jobs.complete(img));
+  assert.ok(jobs.complete(jobs.claimAnalysis(vision, { blockId: pdf, pageId: page })));
+  const v = jobs.claimAnalysis(asr, { blockId: video });
+  assert.ok(jobs.complete(v));
+  assert.equal(jobs.claimAnalysis(asr, { blockId: audio, pageId: other }), null);
+  const a = jobs.claim(false, asr);
+  assert.equal(a.target_id, audio);
+  assert.ok(jobs.fail(a, new Error('secret media and provider response')));
+  assert.equal(state(audio).last_error, 'Asset analysis failed');
+  assert.equal(jobs.claimAnalysis(asr), null);
+  const manual = jobs.claimTargetAnalysis(audio, asr);
+  assert.equal(manual.job_id, a.job_id);
+  // Lost ACK after inference commit: retry reads the extraction cache and can finish enrichment.
+  db.prepare("UPDATE media_assets SET processing_status='indexed' WHERE block_id=?").run(audio);
+  now += JOB_LEASE_MS;
+  assert.equal(jobs.recoverExpired(), 1);
+  now += 2000;
+  const replay = jobs.claimAnalysis(asr);
+  assert.equal(replay.job_id, a.job_id);
+  assert.ok(jobs.complete(replay));
+  // A completed indexed binding can be explicitly reprocessed under a fresh lease.
+  const force = jobs.claimTargetAnalysis(audio, asr);
+  assert.notEqual(force.job_id, a.job_id);
+  jobs.enqueueAnalysisInTransaction(audio, true);
+  db.prepare("UPDATE sources SET status='archived' WHERE page_id=?").run(page);
+  now += JOB_LEASE_MS;
+  assert.equal(jobs.recoverExpired(), 1);
+  assert.equal(state(audio).status, 'completed');
+  assert.equal(jobs.claimTargetAnalysis(audio, asr), null);
+});
+
 test('manual and background mirror share a lease; a replaced binding schedules one followup', async (t) => {
   const f = setup(t),
     a = f.open(),
@@ -284,7 +399,7 @@ test('a foreground claim and wake time respect active source, page, policy and c
   const { db, jobs: seed } = setup(t).open();
   db.exec(`CREATE TEMP TABLE active_data_sources(data_source_id TEXT PRIMARY KEY);
     CREATE TABLE sources(page_id TEXT PRIMARY KEY,data_source_id TEXT,status TEXT);
-    CREATE TABLE media_assets(asset_id TEXT PRIMARY KEY,block_id TEXT UNIQUE,page_id TEXT,mirror_eligible INTEGER,blob_sha256 TEXT,hosting_type TEXT);`);
+    CREATE TABLE media_assets(asset_id TEXT PRIMARY KEY,block_id TEXT UNIQUE,page_id TEXT,mirror_eligible INTEGER,blob_sha256 TEXT,hosting_type TEXT,modality TEXT DEFAULT 'image');`);
   const hidden = '297908d7-ac3e-4b1c-9292-b835fd5f2a03';
   db.prepare("INSERT INTO sources VALUES(?,?,'active'),(?,?,'active')").run(
     page,
@@ -295,7 +410,7 @@ test('a foreground claim and wake time respect active source, page, policy and c
   db.prepare('INSERT INTO active_data_sources VALUES(?)').run(source);
   // Older caches can retain an asset ID distinct from the canonical queue target (block ID).
   db.prepare(
-    "INSERT INTO media_assets VALUES('legacy-asset-a',?,?,1,NULL,'notion_hosted'),('legacy-asset-b',?,?,1,NULL,'external')",
+    "INSERT INTO media_assets(asset_id,block_id,page_id,mirror_eligible,blob_sha256,hosting_type) VALUES('legacy-asset-a',?,?,1,NULL,'notion_hosted'),('legacy-asset-b',?,?,1,NULL,'external')",
   ).run(page, page, hidden, hidden);
   let now = Date.parse('2026-11-29T08:00:00Z');
   const clock = () => now;

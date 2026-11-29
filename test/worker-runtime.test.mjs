@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { fixtureEnv } from './subprocess-env.mjs';
 
 async function freePort() {
   const probe = createServer().listen(0, '127.0.0.1');
@@ -46,7 +47,7 @@ test('standalone webhook worker processes a persisted event without MCP stdin or
     ],
     {
       env: {
-        ...process.env,
+        ...fixtureEnv(),
         NOTION_TOKEN: 'fixture',
         NOTION_DATA_SOURCE_ID: source,
         NOTION_ROOT_ID: '',

@@ -18,6 +18,10 @@ Provide `KB_S3_ENDPOINT`, `KB_S3_BUCKET`, `KB_S3_ACCESS_KEY_ID` and `KB_S3_SECRE
 
 The vault signs HEAD, GET (including byte ranges) and PUT with AWS Signature Version 4. The credentials must permit reading and writing the CAS prefix and distinguishing a missing object in HEAD. `kb_get_asset` creates a fresh temporary download URL for an S3 object. A Notion embed requires a stable public URL. If this bucket has a public HTTPS origin or CDN, set `KB_S3_PUBLIC_BASE_URL` to the base that serves its object keys. Objects embedded through this base are accessible to people who have their URLs. [AWS request signing](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html)
 
+## Analyze mirrored media
+
+Mirrored image, PDF, audio and video blocks are eligible for [media analysis](PERCEPTION.md). With no provider configured, the server keeps the bytes accessible and the analysis jobs pending.
+
 ## Attach an asset to a page
 
 Enable writes and call `kb_ingest_media` with a target page, a modality, and exactly one of `local_path` or `url`. Local files must be under an explicit directory in `KB_INGEST_ROOTS`. Separate multiple absolute directories with `;` on Windows and `:` on macOS or Linux. The paths are interpreted on the machine running the MCP server.

@@ -2,6 +2,8 @@
 
 ## 2.0.0 (unreleased)
 
+- Index image OCR, PDF pages and time-aligned audio/video transcripts. Reuse AI results by content hash and optionally publish a companion note beside the original media. Schema 5 retains existing text search, media and write receipts.
+
 - Mirror media to a local or S3-compatible content-addressed vault, recover expired Notion file URLs and ingest native media with searchable captions. Schema 4 preserves previous media processing results.
 
 - Support multi-source incremental sync, deletion inventories, signed Notion webhooks and durable background jobs. Follow relation or mention edges with `kb_get_neighbors`.

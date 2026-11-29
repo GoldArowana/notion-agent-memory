@@ -23,6 +23,7 @@ import type { DataSourceRole, SqliteStore } from '../storage/sqlite-store.js';
 import { SyncEngine, type SyncApi, type SyncInput } from '../sync/sync-engine.js';
 
 import type { AssetMirrorService } from '../assets/mirror-service.js';
+import type { AnalysisService } from '../ai/analysis-service.js';
 import { ingestMedia, type IngestMediaInput, type NativeMedia } from './media-ingestion.js';
 import { replayResult } from './write-receipt.js';
 
@@ -49,6 +50,8 @@ interface ServiceOptions {
   rootId?: string;
   enableWrites: boolean;
   assets?: AssetMirrorService;
+  analysis?: AnalysisService;
+  autoEnrichNotion?: boolean;
 }
 
 type Action = 'create' | 'update' | 'append' | 'archive';
@@ -202,6 +205,12 @@ export class KnowledgeService {
       sync_jobs: this.store.jobs.counts(),
       knowledge_edges: this.store.graph.count(),
       vault: this.store.assets.metrics(),
+      ai_provider: this.options.analysis?.status() ?? {
+        status: 'unconfigured',
+        vision: false,
+        asr: false,
+      },
+      auto_enrich_notion: this.options.enableWrites && (this.options.autoEnrichNotion ?? false),
     };
   }
 
@@ -266,6 +275,16 @@ export class KnowledgeService {
 
   mirrorAssets(input: { asset_id?: string; page_id?: string } = {}) {
     return this.assetMirror().mirrorAssets(input);
+  }
+
+  analyzeAssets(input: Parameters<AnalysisService['analyzeAssets']>[0] = {}) {
+    if (!this.options.analysis) throw new Error('AI provider is unconfigured');
+    return this.options.analysis.analyzeAssets(input);
+  }
+
+  getTimeline(input: Parameters<AnalysisService['timeline']>[0]) {
+    if (!this.options.analysis) throw new Error('Media analysis service is unavailable');
+    return this.options.analysis.timeline(input);
   }
 
   async ingestMedia(input: IngestMediaInput) {

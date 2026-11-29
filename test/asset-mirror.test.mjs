@@ -191,7 +191,7 @@ test('expired and rejected hosted URLs refresh in place, with two successful dow
   for (const id of [a.id, b.id]) {
     const row = store.assets.get(id);
     assert.equal(row.blob_sha256, sha);
-    assert.equal(row.processing_status, 'mirrored');
+    assert.equal(row.processing_status, 'pending_ai');
     assert.equal(row.url_expires_at, valid);
     assert.ok(row.original_url.endsWith('fresh'));
     assert.deepEqual(await readFile(fileURLToPath(row.persistent_uri)), image);

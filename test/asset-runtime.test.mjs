@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fixtureEnv } from './subprocess-env.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -41,9 +42,7 @@ async function fixture(t, caseName) {
     for (const child of children) await child.stop();
     await rm(dir, { recursive: true, force: true });
   });
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !/^(KB_|NOTION_|NODE_OPTIONS$)/i.test(k)),
-  );
+  const env = fixtureEnv();
   Object.assign(env, {
     NOTION_TOKEN: 'fixture-notion',
     NOTION_DATA_SOURCE_ID: sourceId,
@@ -217,7 +216,7 @@ test('stdio ingest publishes one signed object, attaches a native CDN image at t
   );
   assert.equal(view.outline[1].block_id, hit.block_id);
   const asset = await cli.call('kb_get_asset', { block_id: hit.block_id });
-  assert.equal(asset.processing_status, 'mirrored');
+  assert.equal(asset.processing_status, 'pending_ai');
   assert.equal(asset.sha256, sha);
   assert.equal(new URL(asset.original_url).origin, 'https://cdn.invalid');
   assert.equal(new URL(asset.notion_url).hash, '#' + hit.block_id.replaceAll('-', ''));
@@ -259,7 +258,7 @@ test('standalone worker resumes queued bindings, renews expired or rejected URLs
     const bindings = db.prepare('SELECT * FROM media_assets ORDER BY block_id').all();
     assert.equal(bindings.length, 2);
     for (const asset of bindings) {
-      assert.equal(asset.processing_status, 'mirrored');
+      assert.equal(asset.processing_status, 'pending_ai');
       assert.equal(asset.blob_sha256, sha);
       assert.equal(new URL(asset.original_url).searchParams.get('fixture'), 'fresh');
     }

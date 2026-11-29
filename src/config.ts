@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadAssetConfig } from './assets/config.js';
+import { loadAiConfig } from './ai/provider.js';
 import { normalizeId } from './domain/types.js';
 
 const roles = ['sources', 'notes', 'entities', 'general'] as const;
@@ -46,9 +47,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const token = env.NOTION_TOKEN?.trim();
   if (!token) throw new Error('NOTION_TOKEN is required');
   const dataSourceId = readId('NOTION_DATA_SOURCE_ID', env.NOTION_DATA_SOURCE_ID);
-  const writes = env.KB_ENABLE_WRITES?.trim() || 'false';
-  if (writes !== 'true' && writes !== 'false')
-    throw new Error('KB_ENABLE_WRITES must be true or false');
+  const enableWrites = flag(env, 'KB_ENABLE_WRITES');
+  const autoEnrichNotion = flag(env, 'KB_AUTO_ENRICH_NOTION');
   const configuredPath = env.KB_CACHE_PATH?.trim();
   const cachePath = configuredPath
     ? resolve(configuredPath)
@@ -74,10 +74,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     ...(env.NOTION_ROOT_ID?.trim() ? { rootId: readId('NOTION_ROOT_ID', env.NOTION_ROOT_ID) } : {}),
     cachePath,
     ...loadAssetConfig(env, cachePath),
-    enableWrites: writes === 'true',
+    ai: loadAiConfig(env),
+    enableWrites,
+    autoEnrichNotion,
     intervalSeconds,
     ...(webhookPort ? { webhookPort } : {}),
     ...(webhookSecret ? { webhookSecret } : {}),
     ...(verificationFile && !webhookSecret ? { verificationFile: resolve(verificationFile) } : {}),
   };
+}
+
+function flag(env: NodeJS.ProcessEnv, name: string): boolean {
+  const value = env[name]?.trim() || 'false';
+  if (value !== 'true' && value !== 'false') throw new Error(name + ' must be true or false');
+  return value === 'true';
 }

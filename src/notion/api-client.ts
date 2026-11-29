@@ -429,7 +429,7 @@ export class NotionApiClient {
     for (;;) {
       if (visited.has(id)) throw new Error('Cyclic Notion block parent chain');
       visited.add(id);
-      const block = await this.request(`blocks/${id}`);
+      const block = await this.getBlock(id);
       if (block.object !== 'block' || idOf(block.id) !== id || inTrash(block))
         throw new Error('Notion media or enclosing block is no longer active');
       if (id === blockId) {
@@ -521,17 +521,7 @@ export class NotionApiClient {
         : undefined;
     const { blocks, media } = archived
       ? { blocks: [], media: [] }
-      : await readPageTree(
-          id,
-          listingHash,
-          (parent) =>
-            this.pages((cursor) => {
-              const query = new URLSearchParams({ page_size: '100' });
-              if (cursor) query.set('start_cursor', cursor);
-              return this.request(`blocks/${parent}/children?${query}`);
-            }),
-          previous,
-        );
+      : await readPageTree(id, listingHash, (parent) => this.listChildren(parent), previous);
     return {
       ...mapPage(page, owner, schema, blocks, media, new Date(this.now()).toISOString()),
       listing_properties_hash: listingHash,
@@ -551,6 +541,19 @@ export class NotionApiClient {
         { cause: error },
       );
     }
+  }
+
+  listChildren(blockId: string): AsyncIterable<Json> {
+    const parent = normalizeId(blockId);
+    return this.pages((cursor) => {
+      const query = new URLSearchParams({ page_size: '100' });
+      if (cursor) query.set('start_cursor', cursor);
+      return this.request(`blocks/${parent}/children?${query}`);
+    });
+  }
+
+  getBlock(blockId: string): Promise<Json> {
+    return this.request(`blocks/${normalizeId(blockId)}`);
   }
 
   private content(fields: PageFields): AstBlock[] {

@@ -48,6 +48,10 @@ Search ranks word matches with SQLite FTS5 and BM25. `Intl.Segmenter` splits mul
 
 To keep media after a Notion download URL expires, call `kb_mirror_assets` after syncing or enable a background worker. `kb_get_asset` returns the stored file's identity and a usable access URL. The default vault is local. S3, R2 and MinIO can store the same content-addressed objects. See the [media storage and ingest guide](docs/ASSETS.md).
 
+## Search inside media
+
+To search inside media, configure a compatible vision or transcription endpoint and run `kb_analyze_assets`. Search results can point to a PDF page or a time range inside a recording. Use `kb_get_timeline_or_transcript` to read the surrounding material. Notion companion notes are opt-in. See [media analysis and retrieval](docs/PERCEPTION.md).
+
 ## Write a page
 
 Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `kb_update_page`, `kb_append_blocks`, `kb_ingest_media`, and `kb_archive_page`. Supply the corresponding Notion connection capabilities. To create a page, generate a UUID for this logical operation and pass it to `kb_create_page`.
@@ -87,6 +91,7 @@ src/
   config.ts                  Environment and cache settings
   domain/types.ts            Page, block, asset, and operation contracts
   assets/                    Streaming ingest, local and S3 vaults, mirroring
+  ai/                        Visual and speech providers, temporal windows and companion notes
   storage/                   Versioned SQLite schema, FTS5, word segmentation
   notion/                    Rich block AST, Markdown codec, reconciliation and Notion API
   service/knowledge-service.ts   Sync, retrieval, and idempotent mutations

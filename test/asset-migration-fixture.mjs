@@ -1,5 +1,19 @@
+import { migrateMirrorJobs } from '../dist/storage/sync-jobs.js';
+import { restoreV4SearchSchema } from './content-chunk-migration-fixture.mjs';
+
+export function restoreV4PerceptionSchema(db) {
+  restoreV4SearchSchema(db);
+  db.exec(`DROP TRIGGER retire_deleted_analysis;
+    DROP TABLE companion_appends; DROP TABLE companion_leases;
+    DROP TABLE blob_ai_extractions; DROP TABLE blob_ai_leases; DROP TABLE blob_ai_dispatches;
+    ALTER TABLE media_assets DROP COLUMN ai_revision;
+    DELETE FROM sync_jobs WHERE job_type='analyze_asset';`);
+  migrateMirrorJobs(db);
+}
+
 // Recreate the v3 media layout while retaining old native IDs, media enrichment, and receipts.
 export function restoreV3MediaSchema(db) {
+  restoreV4PerceptionSchema(db);
   db.exec(`
     CREATE TABLE old_media (
       asset_id TEXT PRIMARY KEY, block_id TEXT NOT NULL, page_id TEXT NOT NULL,

@@ -16,7 +16,10 @@ import { transaction } from './transaction.js';
 import { KnowledgeGraph } from './knowledge-graph.js';
 import { AssetStore, type StoredAsset, type AssetAttachment } from './asset-store.js';
 import { SyncJobs } from './sync-jobs.js';
-import { matchExpression, searchable } from './segmenter.js';
+import { matchExpression, matchedExcerpt, searchable, tokenize } from './segmenter.js';
+import { ContentChunks } from './content-chunks.js';
+import { PerceptionStore } from './perception-store.js';
+import { formatTimeRange } from '../ai/segments.js';
 
 export type DataSourceRole = 'sources' | 'notes' | 'entities' | 'general';
 export interface DataSourceRecord {
@@ -84,6 +87,8 @@ export class SqliteStore {
   readonly graph: KnowledgeGraph;
   readonly jobs: SyncJobs;
   readonly assets: AssetStore;
+  readonly perception: PerceptionStore;
+  private readonly chunks: ContentChunks;
   private readonly statements = new Map<string, StatementSync>();
 
   constructor(path: string, options: { mirrorExternalMedia?: boolean } = {}) {
@@ -98,7 +103,9 @@ export class SqliteStore {
       this.graph = new KnowledgeGraph(this.db);
       const mirrorExternalMedia = options.mirrorExternalMedia ?? true;
       this.jobs = new SyncJobs(this.db, Date.now, { mirrorExternalMedia });
-      this.assets = new AssetStore(this.db, this.jobs, mirrorExternalMedia);
+      this.chunks = new ContentChunks(this.db);
+      this.perception = new PerceptionStore(this.db);
+      this.assets = new AssetStore(this.db, this.jobs, mirrorExternalMedia, this.perception);
     } catch (error) {
       this.db.close();
       throw error;
@@ -155,7 +162,7 @@ export class SqliteStore {
       for (const row of removed) {
         const id = String(row.data_source_id);
         this.stmt(
-          "DELETE FROM search_chunks WHERE page_id IN(SELECT page_id FROM sources WHERE data_source_id=? AND status='active')",
+          "DELETE FROM content_chunks WHERE page_id IN(SELECT page_id FROM sources WHERE data_source_id=? AND status='active')",
         ).run(id);
         this.stmt(
           "UPDATE sources SET status='archived',sync_revision=sync_revision+1 WHERE data_source_id=? AND status='active'",
@@ -306,11 +313,11 @@ export class SqliteStore {
       page.listing_properties_hash ?? listingHash ?? propertiesHash(source.raw_properties),
     );
     this.stmt('UPDATE sources SET sync_revision=sync_revision+1 WHERE page_id=?').run(pageId);
-    this.stmt(
-      `INSERT INTO search_chunks(page_id,block_id,title,tags,content) VALUES (?,NULL,?,?,'')
-        ON CONFLICT(page_id) WHERE block_id IS NULL DO UPDATE SET title=excluded.title,tags=excluded.tags
-        WHERE (title,tags) IS NOT (excluded.title,excluded.tags)`,
-    ).run(pageId, searchable(source.title), searchable(source.tags.join(' ')));
+    this.chunks.text(pageId, null, '[]', source.title, {
+      title: searchable(source.title),
+      tags: searchable(source.tags.join(' ')),
+      content: '',
+    });
     // A block move cascades its old asset row. Snapshot eligible enrichment before transferring ownership.
     const incomingIds = JSON.stringify([...paths.keys()]);
     const movedMedia = this.stmt(
@@ -346,7 +353,7 @@ export class SqliteStore {
     const oldAssets = new Map(
       [...movedMedia, ...previousMedia].map((asset) => [asset.block_id, asset]),
     );
-    const mediaText = new Map<string, string[]>();
+    const mediaForBlock = new Map<string, StoredAsset>();
     const assetIds = new Set<string>();
     const mediaBlocks = new Set<string>();
     for (const item of page.media_assets) {
@@ -364,9 +371,7 @@ export class SqliteStore {
       if (assetIds.has(asset.asset_id))
         throw new Error('Duplicate media asset ID in page snapshot');
       assetIds.add(asset.asset_id);
-      const terms = mediaText.get(blockId) ?? [];
-      terms.push(asset.modality, asset.transcript_or_ocr ?? '');
-      mediaText.set(blockId, terms);
+      mediaForBlock.set(blockId, asset);
     }
     if (attachment && !mediaBlocks.has(attachment.block_id))
       throw new Error('Attached media block is missing from the page snapshot');
@@ -384,14 +389,23 @@ export class SqliteStore {
     }
     for (const block of page.blocks) {
       const id = normalizeId(block.block_id);
-      const text = [block.plain_text, ...(mediaText.get(id) ?? [])].join(' ');
-      this.stmt(
-        `INSERT INTO search_chunks(page_id,block_id,title,tags,content) VALUES (?,?,'','',?)
-          ON CONFLICT(block_id) DO UPDATE SET content=excluded.content WHERE content IS NOT excluded.content`,
-      ).run(pageId, id, searchable(text));
+      const asset = mediaForBlock.get(id);
+      const text = [block.plain_text, asset?.transcript_or_ocr].filter(Boolean).join(' ');
+      const path = JSON.stringify(paths.get(id)!);
+      this.chunks.text(pageId, id, path, text, {
+        title: '',
+        tags: '',
+        content: searchable(
+          [block.plain_text, asset?.modality, asset?.transcript_or_ocr].filter(Boolean).join(' '),
+        ),
+      });
+      if (asset)
+        this.stmt(
+          'UPDATE content_chunks SET heading_path=? WHERE block_id=? AND asset_id IS NOT NULL AND heading_path<>?',
+        ).run(path, id, path);
     }
     if (source.status === 'archived')
-      this.stmt('DELETE FROM search_chunks WHERE page_id=?').run(pageId);
+      this.stmt('DELETE FROM content_chunks WHERE page_id=?').run(pageId);
     return this.graph.replacePage(pageId, source.raw_properties, page.blocks);
   }
 
@@ -474,7 +488,7 @@ export class SqliteStore {
       revision ?? null,
     ).changes;
     if (changed) {
-      this.stmt('DELETE FROM search_chunks WHERE page_id=?').run(id);
+      this.stmt('DELETE FROM content_chunks WHERE page_id=?').run(id);
       this.assets.archivePage(id);
     }
     return Number(changed);
@@ -537,7 +551,13 @@ export class SqliteStore {
   search(input: SearchInput) {
     const expression = matchExpression(input.query);
     if (expression === null) return [];
-    const filters = ["s.status='active'", 'd.enabled=1', 'chunks_fts MATCH ?'];
+    const filters = [
+      "s.status='active'",
+      'd.enabled=1',
+      'chunks_fts MATCH ?',
+      `(u.asset_id IS NULL OR EXISTS(SELECT 1 FROM media_assets m JOIN blob_ai_extractions e USING(blob_sha256)
+        WHERE m.asset_id=u.asset_id AND m.ai_revision=e.revision))`,
+    ];
     const values: SQLInputValue[] = [expression];
     for (const [column, value] of [
       ['scope', input.scope],
@@ -562,15 +582,15 @@ export class SqliteStore {
     }
     const rows = this.stmt(
       `SELECT c.page_id, c.block_id, b.block_type, s.title,s.tags_json,s.kind,s.scope, s.content_hash,s.last_edited_time,
-      coalesce(json_extract(b.rich_metadata_json,'$.heading_path'),'[]') AS heading_path,
-      CASE WHEN c.block_id IS NULL THEN s.title ELSE
-        trim(b.plain_text || ' ' || coalesce((SELECT group_concat(m.transcript_or_ocr,' ') FROM media_assets m WHERE m.block_id=c.block_id),''))
-      END AS excerpt,
+      u.chunk_id,u.chunk_index,u.chunk_kind,u.content_hash AS chunk_content_hash,u.asset_id,
+      u.heading_path,u.start_ms,u.end_ms,u.speaker,u.page_number,u.content_text AS excerpt,
       bm25(chunks_fts,0,0,6,3,1) AS rank
       FROM chunks_fts JOIN search_chunks c ON c.rowid=chunks_fts.rowid
+      JOIN content_chunks u USING(chunk_id)
       JOIN sources s ON s.page_id=c.page_id JOIN active_data_sources d ON d.data_source_id=s.data_source_id LEFT JOIN blocks b ON b.block_id=c.block_id
-      WHERE ${filters.join(' AND ')} ORDER BY rank,c.page_id,c.block_id LIMIT ?`,
+      WHERE ${filters.join(' AND ')} ORDER BY rank,c.page_id,c.block_id,u.chunk_kind,u.chunk_index LIMIT ?`,
     ).all(...values, Math.min(100, Math.max(1, input.limit ?? 20)));
+    const terms = tokenize(input.query);
     return rows.map((row) => {
       const pageId = String(row.page_id);
       const blockId = row.block_id === null ? null : String(row.block_id);
@@ -583,13 +603,24 @@ export class SqliteStore {
         block_id: blockId,
         block_type: row.block_type === null ? null : String(row.block_type),
         content_hash: String(row.content_hash),
+        chunk_id: String(row.chunk_id),
+        chunk_index: Number(row.chunk_index),
+        chunk_kind: String(row.chunk_kind),
+        chunk_content_hash: String(row.chunk_content_hash),
+        asset_id: row.asset_id === null ? null : String(row.asset_id),
+        start_ms: row.start_ms === null ? null : Number(row.start_ms),
+        end_ms: row.end_ms === null ? null : Number(row.end_ms),
+        time_range:
+          row.start_ms === null ? null : formatTimeRange(Number(row.start_ms), Number(row.end_ms)),
+        page_number: row.page_number === null ? null : Number(row.page_number),
+        speaker: row.speaker === null ? null : String(row.speaker),
         last_edited_time: String(row.last_edited_time),
         title: String(row.title),
         heading_path: JSON.parse(String(row.heading_path)) as string[],
         kind: row.kind as Source['kind'],
         scope: String(row.scope),
         tags: JSON.parse(String(row.tags_json)) as string[],
-        excerpt: String(row.excerpt).slice(0, 400),
+        excerpt: matchedExcerpt(String(row.excerpt), terms),
         score: -Number(row.rank),
         url,
       };
