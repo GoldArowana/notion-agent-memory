@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import {
   EPISTEMIC_STATUSES,
@@ -15,10 +15,13 @@ const weight = z.number().min(0).max(1);
 const scope = z.string().exactOptional();
 const tier = z.enum(MEMORY_TIERS);
 const modality = z.enum(MODALITIES);
+const maxTokens = z.number().int().min(1).max(32_768).exactOptional();
+const contextQuery = z.string().trim().min(1).max(2048).exactOptional();
 
 export const bootstrapInput = z.strictObject({
   scope,
-  max_tokens: z.number().int().min(1).max(32_768).exactOptional(),
+  max_tokens: maxTokens,
+  context_query: contextQuery,
 });
 
 export const recallInput = z.strictObject({
@@ -31,7 +34,58 @@ export const recallInput = z.strictObject({
   include_superseded: z.boolean().exactOptional(),
   include_history: z.boolean().exactOptional(),
   reinforce: z.boolean().exactOptional(),
+  context_query: contextQuery,
+  detail_level: z.enum(['l0', 'l1', 'l2', 'auto_budget']).exactOptional(),
+  max_tokens: maxTokens,
 });
+
+const offset = z.number().int().min(0).max(2_147_483_647).exactOptional();
+const expandInput = z
+  .strictObject({
+    page_id: id.exactOptional(),
+    chunk_ids: z
+      .array(z.string().min(1).max(512))
+      .min(1)
+      .max(16)
+      .refine((ids) => new Set(ids).size === ids.length, 'Use distinct chunk IDs')
+      .exactOptional(),
+    scope,
+    as_of_iso: instant.exactOptional(),
+    include_history: z.boolean().exactOptional(),
+    include_visual_base64: z.boolean().exactOptional(),
+    offset,
+    text_offset: offset,
+    limit: z.number().int().min(1).max(16).exactOptional(),
+  })
+  .refine(
+    (input) => input.page_id !== undefined || input.chunk_ids !== undefined,
+    'Provide a page ID or one or more chunk IDs',
+  );
+
+const armInput = z
+  .strictObject({
+    operation_id: operationId,
+    page_id: id.exactOptional(),
+    scope,
+    trigger_kind: z.enum(['semantic_context', 'time_window']),
+    condition_text: z.string().trim().min(1).max(2048).exactOptional(),
+    trigger_after_iso: instant.exactOptional(),
+    action_payload: z
+      .json()
+      .refine(
+        (value) => Buffer.byteLength(JSON.stringify(value)) <= 4096,
+        'The reminder payload must fit in 4096 UTF-8 bytes',
+      ),
+    similarity_threshold: weight.exactOptional(),
+    max_fires: z.number().int().min(0).max(1_000_000).exactOptional(),
+  })
+  .refine(
+    (input) =>
+      input.trigger_kind === 'semantic_context'
+        ? input.condition_text !== undefined
+        : input.trigger_after_iso !== undefined,
+    'A context trigger needs condition_text and a time trigger needs trigger_after_iso',
+  );
 
 const observation = {
   operation_id: operationId,
@@ -108,6 +162,8 @@ export interface MemoryTools {
   remember(input: z.infer<typeof rememberInput>): unknown;
   supersede(input: z.infer<typeof supersedeInput>): unknown;
   consolidateMemories(input: z.infer<typeof consolidateInput>): unknown;
+  expand(input: z.infer<typeof expandInput>): CallToolResult | Promise<CallToolResult>;
+  armTrigger(input: z.infer<typeof armInput>): unknown;
 }
 
 export function registerMemoryTools(server: McpServer, memory: MemoryTools, writes: boolean) {
@@ -118,9 +174,9 @@ export function registerMemoryTools(server: McpServer, memory: MemoryTools, writ
     'memory_bootstrap',
     {
       description:
-        'Load active core memories and recent salient context for a session. The default budget is 2000 tokens.',
+        'Load active core memories and recent salient context for a session. The default budget is 2000 tokens. Supply context_query to check and consume applicable reminders.',
       inputSchema: bootstrapInput,
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (input) => response(await memory.bootstrap(input)),
   );
@@ -128,11 +184,21 @@ export function registerMemoryTools(server: McpServer, memory: MemoryTools, writ
     'memory_recall',
     {
       description:
-        'Recall currently valid memories with citations and salience scores. Request a point in time or include history to inspect lineage. Reinforcement updates local counters by default.',
+        'Recall valid memories with citations and salience scores. L0 returns brief headers, L1 (default) returns overviews, L2 returns full detail, and auto_budget mixes levels within max_tokens. Request history to inspect lineage. Current context_query checks applicable reminders. Reinforcement updates local counters by default.',
       inputSchema: recallInput,
-      annotations: { destructiveHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (input) => response(await memory.recall(input)),
+  );
+  server.registerTool(
+    'memory_expand',
+    {
+      description:
+        'Read full memory content by page or chunk ID. Pass include_visual_base64 to receive available vault images or video keyframes as native MCP image blocks. Optional offsets page through long results.',
+      inputSchema: expandInput,
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => memory.expand(input),
   );
   server.registerTool(
     'memory_consolidate',
@@ -149,6 +215,16 @@ export function registerMemoryTools(server: McpServer, memory: MemoryTools, writ
     },
   );
   if (!writes) return;
+  server.registerTool(
+    'memory_arm_trigger',
+    {
+      description:
+        'Create a visible reminder for a future time or matching context. max_fires defaults to one. Zero permits recurring alerts. Matching recall or bootstrap returns the payload to the caller.',
+      inputSchema: armInput,
+      annotations: { destructiveHint: false, idempotentHint: true },
+    },
+    async (input) => response(await memory.armTrigger(input)),
+  );
   server.registerTool(
     'memory_remember',
     {

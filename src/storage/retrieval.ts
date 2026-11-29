@@ -1,7 +1,8 @@
 import type { DatabaseSync, SQLInputValue, StatementSync, SQLOutputValue } from 'node:sqlite';
 import { formatTimeRange } from '../ai/segments.js';
-import { isCurrentChunk } from './content-chunks.js';
+import { fullChunkText, isCurrentChunk, isExternalMediaChunk } from './content-chunks.js';
 import { memoryWhere, type MemoryFilter } from './memory-store.js';
+import { PprGraph } from '../search/ppr-graph.js';
 import { transaction } from './transaction.js';
 import { normalizeId, type Kind, type Modality, type SearchInput } from '../domain/types.js';
 import {
@@ -135,7 +136,7 @@ function adjacent(before: boolean) {
   ) END`;
 }
 const fields = `u.page_id,u.block_id,b.block_type,m.modality,s.data_source_id,s.title,s.tags_json,s.kind,s.scope,s.content_hash,s.last_edited_time,
-    u.chunk_id,u.chunk_index,u.chunk_kind,u.content_hash AS chunk_content_hash,u.asset_id,
+    u.chunk_id,u.chunk_index,u.chunk_kind,u.content_hash AS chunk_content_hash,u.asset_id,${isExternalMediaChunk} AS external_media,
     u.heading_path,u.start_ms,u.end_ms,u.speaker,u.page_number,u.content_text AS excerpt,
     ${adjacent(true)} AS context_before,${adjacent(false)} AS context_after`;
 const metadata = `${active} LEFT JOIN blocks b ON b.block_id=u.block_id LEFT JOIN media_assets m ON m.block_id=u.block_id`;
@@ -161,6 +162,7 @@ function hit(row: Row, terms: readonly string[]) {
     chunk_kind: String(row.chunk_kind),
     chunk_content_hash: String(row.chunk_content_hash),
     asset_id: row.asset_id === null ? null : String(row.asset_id),
+    external_media: !!row.external_media,
     start_ms: row.start_ms === null ? null : Number(row.start_ms),
     end_ms: row.end_ms === null ? null : Number(row.end_ms),
     time_range:
@@ -180,9 +182,37 @@ function hit(row: Row, terms: readonly string[]) {
 }
 export type SearchHit = ReturnType<typeof hit>;
 
+export interface ExpansionRow {
+  trust_tier: import('../security/memory-trust.js').TrustTier;
+  page_id: string;
+  page_hash: string;
+  page_edited: string;
+  sync_revision: number;
+  chunk_id: string;
+  block_id: string | null;
+  kind: string;
+  chunk_hash: string;
+  title: string;
+  heading_path: string;
+  speaker: string | null;
+  text: string;
+  text_length: number;
+  asset_id: string | null;
+  modality: string | null;
+  hosting_type: string | null;
+  blob_sha256: string | null;
+  binding_version: string | null;
+  ai_revision: number | null;
+  start_ms: number | null;
+  end_ms: number | null;
+  page_number: number | null;
+}
+
 export class RetrievalStore {
+  readonly ppr: PprGraph;
   private readonly statements = new Map<string, StatementSync>();
   constructor(private readonly db: DatabaseSync) {
+    this.ppr = new PprGraph(db);
     // SQLite tokenization ignores punctuation. Resolve literal identifiers against
     // native text before the recall cutoff, even when many candidates share postings.
     let previous: string | undefined, pattern: RegExp | undefined;
@@ -203,8 +233,43 @@ export class RetrievalStore {
     return stmt;
   }
   /** Keep citation text, permission checks and memory metadata in one SQLite read snapshot. */
-  withSnapshot<T>(read: () => T): T {
-    return transaction(this.db, read, 'read');
+  withSnapshot<T>(read: () => T, mode: 'read' | 'write' = 'read'): T {
+    return transaction(this.db, read, mode);
+  }
+
+  /** Read original native fragments or extraction passages; apply memory authorization before pagination. */
+  expansionRows(
+    input: {
+      pageId?: string;
+      chunkIds?: readonly string[];
+      limit: number;
+      offset: number;
+      textOffset: number;
+      textLimit: number;
+    },
+    memory: MemoryFilter,
+  ): ExpansionRow[] {
+    const filter = memoryWhere(memory);
+    const from = input.chunkIds
+      ? 'json_each(?) ids JOIN content_chunks u ON u.chunk_id=ids.value'
+      : 'content_chunks u';
+    return this.stmt(
+      `SELECT u.page_id,s.trust_tier,s.sync_revision,s.content_hash AS page_hash,s.last_edited_time AS page_edited,
+      u.chunk_id,u.block_id,u.chunk_kind AS kind,u.content_hash AS chunk_hash,s.title,u.heading_path,u.speaker,
+      substr(${fullChunkText},?,?) AS text,length(${fullChunkText}) AS text_length,m.asset_id,m.modality,m.hosting_type,
+      m.blob_sha256,m.binding_version,m.ai_revision,u.start_ms,u.end_ms,u.page_number FROM ${from} ${metadata}
+      WHERE ${isCurrentChunk} AND (u.asset_id IS NULL OR u.asset_id=m.asset_id)
+        AND (m.page_id IS NULL OR m.page_id=u.page_id) ${filter.sql}${input.pageId ? ' AND u.page_id=?' : ''}
+      ORDER BY ${input.chunkIds ? 'ids.key' : 'u.block_id IS NOT NULL,u.rowid'} LIMIT ? OFFSET ?`,
+    ).all(
+      input.textOffset + 1,
+      input.textLimit,
+      ...(input.chunkIds ? [JSON.stringify(input.chunkIds)] : []),
+      ...filter.params,
+      ...(input.pageId ? [input.pageId] : []),
+      input.limit,
+      input.offset,
+    ) as unknown as ExpansionRow[];
   }
   lexical(input: RetrievalInput, limit: number): SearchHit[] {
     const filter = filters(input);

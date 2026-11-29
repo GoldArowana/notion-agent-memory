@@ -126,7 +126,7 @@ export class MemoryOperations {
           `UPDATE memory_operations SET state='review',plan_json=NULL,result_json=?
       WHERE operation_id=? AND state='pending' AND action='SUPERSEDE'
       AND EXISTS (SELECT 1 FROM write_operations WHERE operation_id=create_id AND state='completed')
-      AND EXISTS (SELECT 1 FROM write_operations WHERE operation_id=update_id AND state='failed')`,
+      AND EXISTS (SELECT 1 FROM write_operations WHERE operation_id=update_id AND state IN ('failed','completed'))`,
         )
         .run(JSON.stringify(result), id).changes === 1
     );

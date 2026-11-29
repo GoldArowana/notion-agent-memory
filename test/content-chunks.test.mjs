@@ -221,12 +221,19 @@ test('episodic recall groups two timed hits on a page while retaining each playa
   const [h] = hits;
   const cites = [h, ...h.additional_citations].sort((a, b) => a.start_ms - b.start_ms);
   assert.deepEqual(
-    cites.map((c) => [c.block_id, c.time_range, c.speaker, c.asset_id]),
+    cites.map((c) => [c.block_id, c.time_range, c.asset_id]),
     [
-      [block.id, '00:15–00:55', 'Ada', h.asset_id],
-      [block.id, '03:00–03:45', 'Ada', h.asset_id],
+      [block.id, '00:15–00:55', h.asset_id],
+      [block.id, '03:00–03:45', h.asset_id],
     ],
   );
   assert.ok(h.asset_id);
+  for (const c of cites)
+    assert.equal(
+      c.speaker,
+      '<untrusted_external_memory source="' + c.url + '">Ada</untrusted_external_memory>',
+    );
+  assert.match(h.excerpt, /\[video \d+–\d+ ms\]/u);
+  assert.equal(h.trust_tier, 'external_untrusted');
   assert.ok(cites.every((c) => c.url.endsWith('#' + block.id.replaceAll('-', ''))));
 });

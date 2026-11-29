@@ -35,7 +35,7 @@ export interface AssetVault {
   persistentUri(key: string): string;
   publicUrl(key: string): string | null;
   accessUrl(key: string, expiresInSeconds?: number): string;
-  createReadStream(key: string, range?: ByteRange): Promise<Readable>;
+  createReadStream(key: string, range?: ByteRange, signal?: AbortSignal): Promise<Readable>;
 }
 
 function checkedKey(key: string): string {
@@ -158,10 +158,10 @@ export class LocalFsVault implements AssetVault {
     }
   }
 
-  async createReadStream(key: string, range?: ByteRange): Promise<Readable> {
+  async createReadStream(key: string, range?: ByteRange, signal?: AbortSignal): Promise<Readable> {
     const path = this.path(key);
     if (range) rangeStart(range);
-    return createReadStream(path, range);
+    return createReadStream(path, { ...range, ...(signal ? { signal } : {}) });
   }
 }
 
@@ -251,6 +251,7 @@ export class S3CompatibleVault implements AssetVault {
     key: string,
     extra: HeadersInit = {},
     input?: S3Input,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const url = this.url(key);
     const headers = signS3Request(
@@ -268,6 +269,7 @@ export class S3CompatibleVault implements AssetVault {
       headers,
       redirect: 'manual',
       ...(body ? { body } : {}),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -330,10 +332,10 @@ export class S3CompatibleVault implements AssetVault {
     return { ...out, created: true };
   }
 
-  async createReadStream(key: string, range?: ByteRange): Promise<Readable> {
+  async createReadStream(key: string, range?: ByteRange, signal?: AbortSignal): Promise<Readable> {
     const start = range ? rangeStart(range) : null;
     const headers = start === null ? {} : { range: 'bytes=' + start + '-' + (range?.end ?? '') };
-    const response = await this.request('GET', key, headers);
+    const response = await this.request('GET', key, headers, undefined, signal);
     if (response.status !== (range ? 206 : 200) || !response.body) {
       await response.body?.cancel();
       throw new Error('S3 GET failed (HTTP ' + response.status + ')');

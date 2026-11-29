@@ -13,6 +13,7 @@ import {
 import { tokenize } from '../storage/segmenter.js';
 import type { SqliteStore } from '../storage/sqlite-store.js';
 import type { MemoryLifecycle } from './memory-lifecycle.js';
+import { untrustedEnvelope } from '../security/memory-trust.js';
 
 export interface ConsolidateInput {
   scope?: string;
@@ -145,8 +146,14 @@ export class Consolidation {
               candidates.map((x) => ({
                 id: x.chunk_id,
                 page_id: x.page_id,
-                title: x.title.slice(0, 240),
-                text: x.excerpt,
+                title:
+                  x.trust_tier === 'external_untrusted'
+                    ? untrustedEnvelope(x.title.slice(0, 240), x.page_id).text
+                    : x.title.slice(0, 240),
+                text:
+                  x.trust_tier === 'external_untrusted'
+                    ? untrustedEnvelope(x.excerpt, x.page_id).text
+                    : x.excerpt,
                 chunk_kind: x.chunk_kind,
               })),
             )
@@ -228,6 +235,7 @@ export class Consolidation {
             epistemic_status: 'hypothesis',
           },
           () => data.assertBeforeWrite(operationId!, frozen.witnesses),
+          data.assertCurrent(frozen.witnesses),
         );
         page = receipt.page_id;
         const target = page;

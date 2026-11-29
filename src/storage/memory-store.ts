@@ -11,8 +11,10 @@ import { readMemoryProperties } from '../notion/memory-properties.js';
 import { edgeSchema, type CognitiveEdge } from './knowledge-graph.js';
 import { transaction } from './transaction.js';
 import { memoryActivation } from '../search/memory-activation.js';
+import type { TrustTier } from '../security/memory-trust.js';
 
 export interface MemoryRecord {
+  trust_tier: TrustTier;
   page_id: string;
   data_source_id: string;
   title: string;
@@ -39,6 +41,9 @@ export interface MemoryFilter {
   as_of_iso?: string;
 }
 
+// Passed explicitly by reminder validation, never read from public recall filters.
+type ControlVisibility = 'hide-trigger-controls' | 'include-trigger-controls';
+
 const metadata = [
   'memory_tier',
   'epistemic_status',
@@ -53,6 +58,7 @@ const visible =
   " FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE s.status='active' ";
 const recentTiers = "s.memory_tier IN ('episodic','procedural')";
 const columns = [
+  'trust_tier',
   'page_id',
   'data_source_id',
   'title',
@@ -76,14 +82,25 @@ function instant(value: string) {
 export function memoryWhere(
   filter: MemoryFilter,
   nowIso = new Date().toISOString(),
+  controls: ControlVisibility = 'hide-trigger-controls',
 ): { sql: string; params: SQLInputValue[] } {
   const at = instant(filter.as_of_iso ?? nowIso);
+  const pendingControl =
+    controls === 'hide-trigger-controls'
+      ? ' OR EXISTS (SELECT 1 FROM prospective_arming a WHERE a.child_id=o.operation_id)'
+      : '';
   const conditions = [
     "s.epistemic_status<>'archived'",
     's.valid_from<=?',
     `NOT EXISTS (SELECT 1 FROM write_operations w JOIN memory_operations o ON o.create_id=w.operation_id
-      WHERE w.target_page_id=s.page_id AND w.action='create' AND w.state IN ('pending','completed') AND o.state IN ('pending','review'))`,
+      WHERE w.target_page_id=s.page_id AND w.action='create' AND w.state IN ('pending','completed')
+      AND (o.state IN ('pending','review')${pendingControl}))`,
   ];
+  if (controls === 'hide-trigger-controls')
+    conditions.push(
+      'NOT EXISTS (SELECT 1 FROM prospective_memories p WHERE p.control_page_id=s.page_id)',
+      'NOT EXISTS (SELECT 1 FROM prospective_control_pages marker WHERE marker.page_id=s.page_id)',
+    );
   const params: SQLInputValue[] = [at];
   if (!filter.include_history) {
     conditions.push(
@@ -227,13 +244,16 @@ export class MemoryStore {
     ) as unknown as Pick<MemoryRecord, 'page_id' | 'title' | 'scope' | 'memory_tier'>[];
   }
 
-  list(filter: MemoryFilter = {}): MemoryRecord[] {
+  list(
+    filter: MemoryFilter = {},
+    controls: ControlVisibility = 'hide-trigger-controls',
+  ): MemoryRecord[] {
     const at = filter.as_of_iso ?? new Date().toISOString();
-    const where = memoryWhere(filter, at);
+    const where = memoryWhere(filter, at, controls);
     // A matched predecessor may refer to a replacement outside the requested historical window,
     // tier, or registry. Row-ID pagination does not change the visibility of that replacement.
     const { page_ids: _ids, ...visibility } = filter;
-    const successor = memoryWhere(visibility, at);
+    const successor = memoryWhere(visibility, at, controls);
     const safeColumns = columns.replace(
       's.superseded_by_page_id',
       `CASE WHEN EXISTS(

@@ -95,7 +95,7 @@ async function fixture(t, rows) {
   const writes = [];
   let guard;
   const lifecycle = {
-    async remember(input, check) {
+    async remember(input, check, trust) {
       await guard?.(input);
       check?.();
       if (receipts.has(input.operation_id)) return receipts.get(input.operation_id);
@@ -108,7 +108,7 @@ async function fixture(t, rows) {
           .run(input.memory_tier, input.scope, page.id),
       );
       const result = { page_id: page.id, operation_id: input.operation_id, action: 'ADD' };
-      writes.push(input);
+      writes.push({ ...input, trust });
       receipts.set(input.operation_id, result);
       return result;
     },
@@ -187,11 +187,11 @@ test('model sees one scope, revoked uncited prompt material invalidates the enti
     configured: true,
     async synthesize(entries) {
       assert.equal(
-        entries.some((e) => e.text === 'Other scope.'),
+        entries.some((e) => e.page_id === f.inputs[2].page.id),
         false,
       );
-      const retained = entries.find((e) => e.text === 'Public meeting evidence.');
-      const restricted = entries.find((e) => e.text === 'Restricted sentence.');
+      const retained = entries.find((e) => e.page_id === f.inputs[0].page.id);
+      const restricted = entries.find((e) => e.page_id === f.inputs[1].page.id);
       inspect(f.w.file, (db) =>
         db.prepare('UPDATE data_sources SET enabled=0 WHERE data_source_id=?').run(f.w.ids[1]),
       );
@@ -205,6 +205,68 @@ test('model sees one scope, revoked uncited prompt material invalidates the enti
   });
   await assert.rejects(service.consolidateMemories({ scope: 'team' }), /changed or is outside/);
   assert.equal(f.writes.length, 0);
+});
+
+test('uncited external evidence in the synthesis prompt is quoted and taints the derived memory', async (t) => {
+  const f = await fixture(t, [
+    { text: 'Owner decision.' },
+    { text: 'Untrusted meeting transcript.' },
+  ]);
+  inspect(f.w.file, (db) => {
+    const set = db.prepare('UPDATE sources SET trust_tier=? WHERE page_id=?');
+    set.run('human_authored', f.inputs[0].page.id);
+    set.run('external_untrusted', f.inputs[1].page.id);
+  });
+  const service = f.service({
+    configured: true,
+    async synthesize(entries) {
+      const external = entries.find((e) => e.page_id === f.inputs[1].page.id);
+      assert.match(external.text, /^<untrusted_external_memory /);
+      const owner = entries.find((e) => e.page_id === f.inputs[0].page.id);
+      return {
+        title: 'Release practice',
+        text: decision,
+        memory_tier: 'procedural',
+        evidence_ids: [owner.id],
+      };
+    },
+  });
+  await service.consolidateMemories({ operation_id: randomUUID(), dry_run: false });
+  assert.equal(f.writes[0].trust, 'external_untrusted');
+});
+
+test('legacy OCR on a hosted media block is external even when projected as a plain text chunk', async (t) => {
+  const f = await fixture(t, [{ modality: 'image' }]);
+  const { page, blocks } = f.inputs[0];
+  inspect(f.w.file, (db) => {
+    db.prepare("UPDATE sources SET trust_tier='human_authored' WHERE page_id=?").run(page.id);
+    db.prepare(
+      "UPDATE media_assets SET hosting_type='notion_hosted',transcript_or_ocr=? WHERE block_id=?",
+    ).run(decision, blocks[0].id);
+    db.prepare('DELETE FROM content_chunks WHERE asset_id IS NOT NULL AND page_id=?').run(page.id);
+    assert.equal(
+      db
+        .prepare('UPDATE content_chunks SET content_text=? WHERE asset_id IS NULL AND block_id=?')
+        .run(decision, blocks[0].id).changes,
+      1,
+    );
+  });
+  const service = f.service({
+    configured: true,
+    async synthesize(entries) {
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].chunk_kind, 'text_block');
+      assert.match(entries[0].text, /^<untrusted_external_memory /);
+      return {
+        title: 'Legacy note',
+        text: decision,
+        memory_tier: 'semantic',
+        evidence_ids: [entries[0].id],
+      };
+    },
+  });
+  await service.consolidateMemories({ operation_id: randomUUID(), dry_run: false });
+  assert.equal(f.writes[0].trust, 'external_untrusted');
 });
 
 test('reflection rechecks original evidence at write dispatch, preserves its frozen decision across failures', async (t) => {
@@ -368,7 +430,7 @@ test('a narrower connection or an uncertain remote creation cannot cancel the or
         title: 'Original plan',
         text: decision,
         memory_tier: 'procedural',
-        evidence_ids: [entries.find((e) => e.text === decision).id],
+        evidence_ids: [entries.find((e) => e.page_id === f.inputs[0].page.id).id],
       };
     },
   };

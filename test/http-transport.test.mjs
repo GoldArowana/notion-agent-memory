@@ -234,8 +234,17 @@ test('memory REST uses strict MCP schemas, scoped write permission and bearer au
     return { status: result.status, body: body && JSON.parse(body) };
   }
   for (const [method, input] of [
-    ['bootstrap', { max_tokens: 8 }],
-    ['recall', { query: 'memory', tiers: ['core'] }],
+    ['bootstrap', { max_tokens: 8, context_query: 'deploy' }],
+    [
+      'recall',
+      {
+        query: 'memory',
+        tiers: ['core'],
+        context_query: 'deploy',
+        detail_level: 'auto_budget',
+        max_tokens: 512,
+      },
+    ],
     ['remember', update],
   ]) {
     assert.equal((await call(enabled.base, method, input, {})).status, 401);
@@ -255,7 +264,11 @@ test('memory REST uses strict MCP schemas, scoped write permission and bearer au
   );
   for (const [method, input] of [
     ['bootstrap', { max_tokens: 0 }],
+    ['bootstrap', { context_query: ' ' }],
     ['recall', { query: ' ', tiers: [] }],
+    ['recall', { query: 'test', context_query: 'x'.repeat(2049) }],
+    ['recall', { query: 'test', detail_level: 'l3' }],
+    ['recall', { query: 'test', max_tokens: 0 }],
     ['recall', { query: 'q', as_of_iso: '2026-11-29T00:00:00' }],
     ['remember', { ...update, importance: 1.1 }],
     ['remember', { ...update, media_url: 'https://example.org/temporary?signature=expired' }],
@@ -305,7 +318,22 @@ test('memory REST uses strict MCP schemas, scoped write permission and bearer au
 
 test('memory MCP enforces the same resolution and write gates before calling lifecycle methods', async (t) => {
   const calls = [];
+  const pixel =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9eAbkAAAAASUVORK5CYII=';
   const memory = {
+    expand() {
+      calls.push('expand');
+      return {
+        content: [
+          { type: 'text', text: '{"detail_level":"l2"}' },
+          { type: 'image', data: pixel, mimeType: 'image/png' },
+        ],
+      };
+    },
+    armTrigger(input) {
+      calls.push('arm');
+      return input;
+    },
     remember(input) {
       calls.push('remember');
       return input;
@@ -359,11 +387,23 @@ test('memory MCP enforces the same resolution and write gates before calling lif
     target_page_id: randomUUID(),
   };
   const commit = { dry_run: false, operation_id: randomUUID() };
+  const reminder = {
+    operation_id: randomUUID(),
+    trigger_kind: 'semantic_context',
+    condition_text: 'release',
+    action_payload: { text: 'Check the approved build profile' },
+  };
   for (const [base, name, args] of [
     [writable.base, 'memory_remember', { ...observation, auto_reconcile: true }],
     [writable.base, 'memory_consolidate', { dry_run: false }],
     [readonly.base, 'memory_consolidate', commit],
     [readonly.base, 'memory_remember', observation],
+    [readonly.base, 'memory_arm_trigger', reminder],
+    [writable.base, 'memory_arm_trigger', { ...reminder, condition_text: ' ' }],
+    [writable.base, 'memory_arm_trigger', { ...reminder, trigger_kind: 'time_window' }],
+    [writable.base, 'memory_arm_trigger', { ...reminder, action_payload: '字'.repeat(1400) }],
+    [readonly.base, 'memory_expand', { include_visual_base64: true }],
+    [readonly.base, 'memory_expand', { chunk_ids: ['a', 'a'] }],
   ]) {
     const response = await rpc(base, name, args);
     assert.ok(response.error || response.result?.isError, JSON.stringify(response));
@@ -377,10 +417,19 @@ test('memory MCP enforces the same resolution and write gates before calling lif
     ],
     [readonly.base, 'memory_consolidate', { dry_run: true }],
     [writable.base, 'memory_consolidate', commit],
+    [writable.base, 'memory_arm_trigger', reminder],
   ]) {
     const response = await rpc(base, name, args);
     assert.ok(!response.error && !response.result?.isError, JSON.stringify(response));
     assert.deepEqual(JSON.parse(response.result.content[0].text), args);
   }
-  assert.deepEqual(calls, ['remember', 'supersede', 'consolidate', 'consolidate']);
+  const image = await rpc(readonly.base, 'memory_expand', {
+    chunk_ids: ['diagram:1'],
+    include_visual_base64: true,
+  });
+  assert.deepEqual(image.result?.content, [
+    { type: 'text', text: '{"detail_level":"l2"}' },
+    { type: 'image', data: pixel, mimeType: 'image/png' },
+  ]);
+  assert.deepEqual(calls, ['remember', 'supersede', 'consolidate', 'consolidate', 'arm', 'expand']);
 });

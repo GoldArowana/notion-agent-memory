@@ -1,8 +1,9 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { canonicalHash, OperationConflictError } from '../domain/types.js';
 import { formatTimeRange } from '../ai/segments.js';
-import { isCurrentChunk } from './content-chunks.js';
+import { isCurrentChunk, isExternalMediaChunk } from './content-chunks.js';
 import { transaction } from './transaction.js';
+import { isUntrustedPassage, type TrustTier, type WriteTrust } from '../security/memory-trust.js';
 
 // Freeze the exact decision before touching Notion. Separate chunk claims protect
 // overlapping time windows and workers without serializing unrelated scopes.
@@ -24,6 +25,7 @@ export const consolidationSchema = `
 `;
 
 export interface ReflectionEvidence {
+  trust_tier: TrustTier;
   data_source_id: string;
   page_id: string;
   title: string;
@@ -51,6 +53,7 @@ export interface ReflectionPlan {
   evidence: ReflectionEvidence[];
 }
 export interface ReflectionWitness {
+  trust_tier?: TrustTier;
   data_source_id: string;
   chunk_id: string;
   fingerprint: string;
@@ -60,10 +63,13 @@ export interface FrozenReflection {
   witnesses: ReflectionWitness[];
 }
 export function witness(item: ReflectionEvidence): ReflectionWitness {
+  // Keep the original fingerprint compatible with frozen version-seven plans.
+  const { trust_tier, ...locator } = item;
   return {
+    trust_tier,
     data_source_id: item.data_source_id,
     chunk_id: item.chunk_id,
-    fingerprint: canonicalHash(item),
+    fingerprint: canonicalHash(locator),
   };
 }
 export class StaleReflectionError extends Error {}
@@ -76,11 +82,12 @@ const available = `${isCurrentChunk} AND trim(u.content_text)<>'' AND NOT EXISTS
   (SELECT 1 FROM memory_reflection_evidence c WHERE c.chunk_id=u.chunk_id AND c.content_hash=u.content_hash)
   AND (u.block_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM content_chunks body WHERE body.page_id=u.page_id
     AND body.block_id IS NOT NULL AND trim(body.content_text)<>''))`;
-const fields = `s.data_source_id,s.page_id,s.title,s.scope,s.occurred_at,u.chunk_id,u.content_hash,u.chunk_kind,
+const fields = `CASE WHEN ${isExternalMediaChunk} THEN 'external_untrusted' ELSE s.trust_tier END AS trust_tier,
+  s.data_source_id,s.page_id,s.title,s.scope,s.occurred_at,u.chunk_id,u.content_hash,u.chunk_kind,
   u.block_id,u.asset_id,u.heading_path,u.start_ms,u.end_ms,u.page_number,u.speaker,
   substr(u.content_text,1,900) AS excerpt`;
 const origin =
-  ' FROM content_chunks u JOIN sources s USING(page_id) JOIN active_data_sources d USING(data_source_id)';
+  ' FROM content_chunks u JOIN sources s USING(page_id) JOIN active_data_sources d USING(data_source_id) LEFT JOIN media_assets m ON m.block_id=u.block_id';
 
 function evidence(row: Record<string, SQLInputValue>): ReflectionEvidence {
   const raw = row as unknown as Omit<ReflectionEvidence, 'heading_path' | 'time_range' | 'url'> & {
@@ -88,6 +95,7 @@ function evidence(row: Record<string, SQLInputValue>): ReflectionEvidence {
   };
   return {
     ...raw,
+    trust_tier: isUntrustedPassage(raw.trust_tier, raw) ? 'external_untrusted' : raw.trust_tier,
     heading_path: JSON.parse(raw.heading_path) as string[],
     time_range:
       raw.start_ms === null || raw.end_ms === null
@@ -147,19 +155,30 @@ export class ConsolidationStore {
   }
 
   /** Check current source authorization, episode validity and the full locator after remote waits. */
-  assertCurrent(witnesses: ReflectionWitness[]) {
-    const expected = new Map(witnesses.map((item) => [item.chunk_id, item.fingerprint]));
+  assertCurrent(witnesses: ReflectionWitness[]): WriteTrust {
+    const expected = new Map(witnesses.map((item) => [item.chunk_id, item]));
     const rows = this.db
       .prepare(
         `SELECT ${fields}${origin} WHERE u.chunk_id IN (SELECT value FROM json_each(?))
       AND ${active} AND ${isCurrentChunk}`,
       )
-      .all(JSON.stringify([...expected.keys()]));
+      .all(JSON.stringify([...expected.keys()]))
+      .map((row) => witness(evidence(row)));
     if (
       rows.length !== expected.size ||
-      rows.some((row) => canonicalHash(evidence(row)) !== expected.get(String(row.chunk_id)))
+      rows.some((row) => {
+        const prior = expected.get(row.chunk_id);
+        return (
+          !prior ||
+          prior.fingerprint !== row.fingerprint ||
+          (prior.trust_tier !== undefined && prior.trust_tier !== row.trust_tier)
+        );
+      })
     )
       throw new StaleReflectionError('Reflection evidence changed or is outside the active scope');
+    return rows.some((row) => row.trust_tier === 'external_untrusted')
+      ? 'external_untrusted'
+      : 'agent_inferred';
   }
 
   assertBeforeWrite(id: string, witnesses: ReflectionWitness[]) {

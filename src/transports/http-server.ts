@@ -14,7 +14,12 @@ import {
   type McpHttpHandler,
 } from '@modelcontextprotocol/server';
 import type { ZodType } from 'zod';
-import { DefinitiveWriteError, OperationConflictError, type CreateInput } from '../domain/types.js';
+import {
+  DefinitiveWriteError,
+  MemoryInputError,
+  OperationConflictError,
+  type CreateInput,
+} from '../domain/types.js';
 import {
   bootstrapInput,
   recallInput,
@@ -37,13 +42,11 @@ interface DaemonRoutes {
 const digest = (s: string) => createHash('sha256').update(s).digest();
 const maxMcpBytes = 4 * 1024 * 1024;
 
-class MemoryBodyError extends Error {}
-
 function memoryBody<T>(schema: ZodType<T>, body: unknown): T {
   const parsed = schema.safeParse(body);
   if (parsed.success) return parsed.data;
   const issue = parsed.error.issues[0];
-  throw new MemoryBodyError(
+  throw new MemoryInputError(
     issue?.code === 'custom'
       ? issue.message
       : 'Invalid memory request field: ' + String(issue?.path[0] ?? 'request'),
@@ -196,7 +199,7 @@ export async function startHttpDaemon(config: HttpDaemonConfig, routes: DaemonRo
         return;
       }
       if (error instanceof BodyLimitError) rejectRequest(req, res, 413);
-      else if (error instanceof CaptureInputError || error instanceof MemoryBodyError)
+      else if (error instanceof CaptureInputError || error instanceof MemoryInputError)
         json(res, 400, { error: error.message });
       else if (error instanceof MemoryReviewRequiredError)
         json(res, 409, {

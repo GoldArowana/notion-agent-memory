@@ -10,6 +10,9 @@ import { vectorSchema, migrateVectorCacheVersion } from '../search/vector-store.
 import { migrateMemory } from './memory-store.js';
 import { memoryOperationSchema } from './memory-operations.js';
 import { consolidationSchema } from './memory-consolidation-store.js';
+import { migrateTrust } from '../security/memory-trust.js';
+import { migrateDisclosure } from './disclosure-store.js';
+import { prospectiveSchema } from './prospective-store.js';
 import { migrateAssets } from './asset-schema.js';
 import { SYNC_JOBS_SCHEMA_V3, migrateMirrorJobs, migrateEmbeddingJobs } from './sync-jobs.js';
 
@@ -140,6 +143,11 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [
     db.exec(memoryOperationSchema);
     db.exec(consolidationSchema);
     migrateVectorCacheVersion(db);
+  },
+  (db) => {
+    migrateTrust(db);
+    migrateDisclosure(db);
+    db.exec(prospectiveSchema);
   },
 ];
 

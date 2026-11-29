@@ -101,8 +101,10 @@ test('memory HTTP and stdio agree on temporal recall, source properties, access 
   const catalog = (await app.rpc('tools/list')).result.tools.map((tool) => tool.name);
   assert.equal(catalog.filter((name) => name.startsWith('kb_')).length, 16);
   assert.deepEqual(catalog.filter((name) => name.startsWith('memory_')).sort(), [
+    'memory_arm_trigger',
     'memory_bootstrap',
     'memory_consolidate',
+    'memory_expand',
     'memory_recall',
     'memory_remember',
     'memory_supersede',

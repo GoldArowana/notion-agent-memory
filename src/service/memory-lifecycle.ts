@@ -21,6 +21,13 @@ import type { MemoryRecord } from '../storage/memory-store.js';
 import { tokenize } from '../storage/segmenter.js';
 import type { KnowledgeService } from './knowledge-service.js';
 import { capturePageInput } from './quick-capture.js';
+import {
+  isUntrustedPassage,
+  untrustedEnvelope,
+  type TrustTier,
+  type WriteTrust,
+} from '../security/memory-trust.js';
+import { contentProvenance } from '../security/write-provenance.js';
 
 export interface RememberInput {
   operation_id: string;
@@ -58,11 +65,11 @@ export class MemoryReviewRequiredError extends OperationConflictError {
     readonly replacement_page_id: string,
   ) {
     super(
-      'Predecessor changed before the update. Inspect replacement draft ' +
+      'The predecessor changed during reconciliation. Inspect replacement draft ' +
         replacement_page_id +
         ' and original ' +
         predecessor_page_id +
-        ' in Notion. The original was not superseded.',
+        ' in Notion before resolving their lineage.',
     );
   }
 }
@@ -76,6 +83,7 @@ interface Target {
   edited: string;
 }
 interface Plan {
+  writeTrust?: WriteTrust;
   evidence: Evidence[];
   action: Action;
   target: Target | null;
@@ -86,6 +94,8 @@ interface Plan {
   retitle: boolean;
 }
 interface Evidence {
+  trust?: TrustTier;
+  external?: boolean;
   page: string;
   block: string | null;
   stamp: string;
@@ -101,7 +111,7 @@ interface StoredResult {
   oldSource: string | null;
 }
 function stamp(record: MemoryRecord) {
-  const { access_count: _count, last_accessed_at: _access, ...belief } = record;
+  const { access_count: _count, last_accessed_at: _access, trust_tier: _trust, ...belief } = record;
   return canonicalHash(belief);
 }
 
@@ -212,7 +222,13 @@ export class MemoryLifecycle {
         query: '',
         memory: { scope: e.scope, tiers: [e.tier] },
       })[0];
-      if (!m || stamp(m) !== e.stamp || hit?.chunk_content_hash !== e.hash)
+      if (
+        !m ||
+        stamp(m) !== e.stamp ||
+        hit?.chunk_content_hash !== e.hash ||
+        (e.trust !== undefined && m.trust_tier !== e.trust) ||
+        (e.external !== undefined && e.external !== isUntrustedPassage(m.trust_tier, hit))
+      )
         throw new PageVersionConflictError(
           'Candidate evidence changed during memory reconciliation',
         );
@@ -248,15 +264,19 @@ export class MemoryLifecycle {
         memory.epistemic_status === 'archived'
       )
         continue;
+      const external = isUntrustedPassage(memory.trust_tier, hit);
+      const snippet = hit.excerpt.slice(0, 1600);
       candidates.set(hit.page_id, {
         page_id: hit.page_id,
-        title: hit.title,
-        text: hit.excerpt.slice(0, 1600),
+        title: external ? untrustedEnvelope(hit.title, hit.page_id).text : hit.title,
+        text: external ? untrustedEnvelope(snippet, hit.page_id).text : snippet,
       });
       evidence.push({
         page: memory.page_id,
         block: hit.block_id,
         stamp: stamp(memory),
+        trust: memory.trust_tier,
+        external,
         chunk: hit.chunk_id,
         hash: hit.chunk_content_hash,
         scope,
@@ -295,7 +315,7 @@ export class MemoryLifecycle {
     };
   }
 
-  private async plan(input: RememberInput): Promise<Plan> {
+  private async plan(input: RememberInput, suppliedTrust?: WriteTrust): Promise<Plan> {
     const evidence: Evidence[] = [];
     const decision = await this.decide(input, evidence);
     this.checkEvidence(evidence);
@@ -379,6 +399,7 @@ export class MemoryLifecycle {
     }
     return {
       evidence,
+      writeTrust: this.writeTrust(input, evidence, markdown, suppliedTrust),
       action: decision.action,
       target,
       fields,
@@ -389,7 +410,61 @@ export class MemoryLifecycle {
     };
   }
 
-  private checkTarget(plan: Plan) {
+  private writeTrust(
+    input: RememberInput,
+    evidence: Evidence[],
+    markdown: string,
+    suppliedTrust?: WriteTrust,
+  ): WriteTrust {
+    // Older pending decisions did not persist passage provenance. Bind the current
+    // witnesses before dispatch so subsequent checks also catch uncited OCR changes.
+    for (const e of evidence) {
+      if (e.external !== undefined) continue;
+      const record = this.store.memory.get(e.page);
+      const hit = this.store.retrieval.hydrate([e.chunk], {
+        query: '',
+        memory: { scope: e.scope, tiers: [e.tier] },
+      })[0];
+      e.external = !record || !hit || isUntrustedPassage(record.trust_tier, hit);
+      if (record) e.trust = record.trust_tier;
+    }
+    if (
+      suppliedTrust === 'external_untrusted' ||
+      input.asset_id ||
+      input.media_url ||
+      evidence.some(
+        (e) => e.external || this.store.memory.get(e.page)?.trust_tier === 'external_untrusted',
+      )
+    )
+      return 'external_untrusted';
+    return contentProvenance({
+      markdown,
+      ...(input.title === undefined ? {} : { title: input.title }),
+    })(this.store);
+  }
+
+  private checkAuthority(plan: Plan, input: RememberInput, trust: WriteTrust) {
+    const source = plan.target ? this.store.memory.get(plan.target.id) : null;
+    if (
+      plan.action !== 'NOOP' &&
+      trust === 'external_untrusted' &&
+      (plan.fields.memory_tier ?? source?.memory_tier) === 'core'
+    )
+      throw new DefinitiveWriteError('External material cannot be written into a core memory');
+    if (input.auto_reconcile && (plan.action === 'SUPERSEDE' || plan.action === 'MERGE_UPDATE')) {
+      if (source?.trust_tier === 'human_verified')
+        throw new PageVersionConflictError(
+          'A human-verified memory requires an explicit targeted resolution',
+        );
+      if (trust === 'external_untrusted' && source?.trust_tier !== 'external_untrusted')
+        throw new PageVersionConflictError(
+          'External evidence cannot drive an automatic replacement of a higher-trust memory',
+        );
+    }
+  }
+
+  private checkTarget(plan: Plan, input: RememberInput, trust: WriteTrust) {
+    this.checkAuthority(plan, input, trust);
     this.checkEvidence(plan.evidence);
     if (!plan.target) return;
     const source = this.store.memory.get(plan.target.id);
@@ -427,7 +502,13 @@ export class MemoryLifecycle {
 
   /** Concurrent deliveries in this process share the model decision. The SQLite reservation
    * and guarded child receipts also serialize mutations from other processes. */
-  private async reserve(input: RememberInput, id: string, hash: string, source: string) {
+  private async reserve(
+    input: RememberInput,
+    id: string,
+    hash: string,
+    source: string,
+    suppliedTrust?: WriteTrust,
+  ) {
     const running = this.planning.get(id);
     if (running) {
       if (running.hash !== hash)
@@ -436,7 +517,7 @@ export class MemoryLifecycle {
         );
       return running.work;
     }
-    const work = this.plan(input).then((plan) =>
+    const work = this.plan(input, suppliedTrust).then((plan) =>
       this.store.memoryOperations.reserve(
         id,
         hash,
@@ -444,7 +525,7 @@ export class MemoryLifecycle {
         plan.action,
         plan.target?.id ?? null,
         plan,
-        () => this.checkTarget(plan),
+        () => this.checkTarget(plan, input, plan.writeTrust!),
       ),
     );
     this.planning.set(id, { hash, work });
@@ -455,7 +536,11 @@ export class MemoryLifecycle {
     }
   }
 
-  async remember(input: RememberInput, beforeCreate?: () => void): Promise<MemoryResult> {
+  async remember(
+    input: RememberInput,
+    beforeCreate?: () => void,
+    suppliedTrust?: WriteTrust,
+  ): Promise<MemoryResult> {
     const policy = this.knowledge.writeScope;
     if (!policy.enabled) throw new Error('Writes are disabled');
     validate(input);
@@ -464,17 +549,33 @@ export class MemoryLifecycle {
     const operations = this.store.memoryOperations;
     const state =
       operations.read(id, hash, policy.dataSourceId) ??
-      (await this.reserve(input, id, hash, policy.dataSourceId));
-    if (state.state === 'completed')
-      return this.visible(JSON.parse(state.result_json!) as StoredResult);
+      (await this.reserve(input, id, hash, policy.dataSourceId, suppliedTrust));
+    if (state.state === 'completed') {
+      const receipt = this.visible(JSON.parse(state.result_json!) as StoredResult);
+      if (
+        suppliedTrust === 'external_untrusted' &&
+        receipt.action !== 'NOOP' &&
+        this.store.memory.get(receipt.page_id)?.trust_tier !== 'external_untrusted'
+      )
+        throw new OperationConflictError(
+          'The existing memory receipt belongs to a different provenance',
+        );
+      return receipt;
+    }
     if (state.state === 'review') this.review(JSON.parse(state.result_json!) as StoredResult);
     const plan = JSON.parse(state.plan_json!) as Plan;
+    const trust = this.writeTrust(
+      input,
+      plan.evidence,
+      plan.markdown,
+      plan.writeTrust === 'external_untrusted' ? plan.writeTrust : suppliedTrust,
+    );
     const target = plan.target;
     if (target && !this.store.isSourceActive(target.source_id))
       throw new Error('Memory target is outside the active data sources');
     let pageId = target?.id;
     const beforeDispatch = () => {
-      this.checkTarget(plan);
+      this.checkTarget(plan, input, trust);
       if (input.asset_id) this.assetReference(input.asset_id, plan.scope);
       beforeCreate?.();
     };
@@ -491,7 +592,7 @@ export class MemoryLifecycle {
             ...args,
             operation_id: operations.child(id, 'create'),
           },
-          { origin: 'memory', beforeDispatch },
+          { origin: 'memory', beforeDispatch, writeTrust: trust },
         );
         if (!('page_id' in receipt))
           throw new Error('Memory creation did not return a page receipt');
@@ -521,7 +622,7 @@ export class MemoryLifecycle {
             expected_last_edited_time: target.edited,
             operation_id: operations.child(id, 'update'),
           },
-          { beforeDispatch },
+          { beforeDispatch, writeTrust: trust },
         );
         if (!receipt.cache_refreshed) await this.knowledge.sync({ page_id: target.id });
       }
@@ -541,7 +642,21 @@ export class MemoryLifecycle {
       return this.visible(
         operations.finish(id, () => {
           this.visible(stored);
-          if (plan.action === 'NOOP') this.checkTarget(plan);
+          // The guarded write may already have succeeded on a previous delivery.
+          // Keep a subsequent human edit intact when closing its local receipt.
+          if (
+            plan.action === 'MERGE_UPDATE' &&
+            input.auto_reconcile &&
+            this.store.memory.get(result.page_id)?.trust_tier === 'human_verified'
+          )
+            return stored;
+          this.checkAuthority(plan, input, trust);
+          if (
+            plan.action === 'SUPERSEDE' &&
+            this.store.memory.get(result.page_id)?.trust_tier === 'human_verified'
+          )
+            throw new PageVersionConflictError('The replacement draft was verified after creation');
+          if (plan.action === 'NOOP') this.checkTarget(plan, input, trust);
           else {
             this.store.memory.patch(result.page_id, plan.fields);
             if (plan.action === 'SUPERSEDE')

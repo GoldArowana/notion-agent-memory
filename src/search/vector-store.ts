@@ -143,11 +143,11 @@ export function normalizeVector(input: ArrayLike<number>) {
   for (let i = 0; i < n; i++) value[i] = input[i]! / largest / norm;
   return value;
 }
-function encode(vector: Float32Array) {
+export function encodeVector(vector: Float32Array) {
   const bytes = Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
   return le ? bytes : bytes.swap32();
 }
-function decode(bytes: Uint8Array) {
+export function decodeVector(bytes: Uint8Array) {
   if (le && bytes.byteOffset % 4 === 0)
     return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
   const result = new Float32Array(bytes.byteLength / 4);
@@ -315,7 +315,7 @@ export class VectorStore {
     const n = dimensions ?? vectors[0]!.length;
     const bytes = vectors.map((raw) => {
       if (raw.length !== n) throw new Error('Embedding dimension mismatch');
-      return encode(normalizeVector(raw));
+      return encodeVector(normalizeVector(raw));
     });
     return transaction(this.db, () => {
       if (!this.isActive(model, dimensions)) return 0;
@@ -436,7 +436,7 @@ export class VectorStore {
         )) {
           const id = String(row.chunk_id),
             hash = String(row.content_hash),
-            v = decode(row.vector_f32 as Uint8Array);
+            v = decodeVector(row.vector_f32 as Uint8Array);
           if (matrix) {
             matrix.values.set(v, matrix.ids.length * matrix.stride);
             matrix.ids.push(id);

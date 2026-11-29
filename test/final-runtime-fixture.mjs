@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { fixtureEnv } from './subprocess-env.mjs';
-import { wav } from './perception-runtime-fixture.mjs';
+import { png, wav } from './perception-runtime-fixture.mjs';
 
 export const rich = (s) => [{ type: 'text', text: { content: s }, plain_text: s }];
 const meta = {
@@ -18,10 +18,6 @@ const meta = {
   'io.modelcontextprotocol/clientInfo': { name: 'final-runtime', version: '1' },
   'io.modelcontextprotocol/clientCapabilities': {},
 };
-const png = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9eAbkAAAAASUVORK5CYII=',
-  'base64',
-);
 const list = (results) => ({ object: 'list', results, has_more: false, next_cursor: null });
 
 function unpack(response) {
@@ -46,10 +42,14 @@ async function listen(server) {
   return server.address().port;
 }
 
-export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
+export async function finalFixture(t, { properties = {}, memoryChat, video } = {}) {
   const columns = { Name: 'title', Scope: 'rich_text', Tags: 'multi_select', ...properties };
   const dir = await mkdtemp(join(tmpdir(), 'kb-final-runtime-'));
   const sources = [randomUUID(), randomUUID()];
+  const actors = {
+    person: { object: 'user', type: 'person', id: randomUUID() },
+    bot: { object: 'user', type: 'bot', id: randomUUID() },
+  };
   const pages = new Map(),
     blocks = new Map();
   const calls = {
@@ -70,6 +70,8 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
       id: randomUUID(),
       object: 'page',
       in_trash: false,
+      created_by: actors.person,
+      last_edited_by: actors.person,
       last_edited_time: time(),
       parent: { type: 'data_source_id', data_source_id: source },
       properties: {
@@ -117,6 +119,10 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
       }
       if (path === '/media/meeting') {
         res.writeHead(200, { 'content-type': 'audio/wav' }).end(wav);
+        return;
+      }
+      if (path === '/media/film' && video) {
+        res.writeHead(200, { 'content-type': 'video/mp4' }).end(video);
         return;
       }
       const parts = [];
@@ -191,6 +197,11 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
       }
       assert.equal(req.headers.authorization, 'Bearer fixture-notion');
       const [kind, id, action] = path.slice('/notion/v1/'.length).split('/');
+      if (kind === 'users') {
+        const user =
+          id === 'me' ? actors.bot : Object.values(actors).find((actor) => actor.id === id);
+        return reply(user ? 200 : 404, user ?? { code: 'object_not_found' });
+      }
       if (['PATCH', 'DELETE'].includes(req.method) || (req.method === 'POST' && kind === 'pages'))
         calls.writes.push({ method: req.method, kind, id, action, body });
       if (kind === 'data_sources' && sources.includes(id)) {
@@ -213,6 +224,7 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
       if (kind === 'pages' && !id && req.method === 'POST') {
         calls.creates++;
         const p = page('', body.parent.data_source_id);
+        p.created_by = p.last_edited_by = actors.bot;
         for (const [name, value] of Object.entries(body.properties))
           p.properties[name] = { id: name, type: columns[name], ...value };
         for (const b of body.children ?? []) append(p, b);
@@ -227,6 +239,7 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
           }
           if (body.in_trash !== undefined) p.in_trash = body.in_trash;
           p.last_edited_time = time();
+          p.last_edited_by = actors.bot;
           return reply(200, p);
         }
         return faults.pageReads
@@ -237,6 +250,7 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
         const p = pages.get(id) ?? blocks.get(id);
         if (req.method === 'PATCH' && p) {
           p.last_edited_time = time();
+          p.last_edited_by = actors.bot;
           return reply(200, list(body.children.map((b) => append(p, b))));
         }
         return reply(
@@ -252,6 +266,7 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
           let ancestor = b;
           while (ancestor) {
             ancestor.last_edited_time = time();
+            ancestor.last_edited_by = actors.bot;
             const parentId = ancestor.parent[ancestor.parent.type];
             ancestor = blocks.get(parentId) ?? pages.get(parentId);
           }
@@ -417,6 +432,7 @@ export async function finalFixture(t, { properties = {}, memoryChat } = {}) {
     pages,
     blocks,
     sources,
+    actors,
     cache,
     token,
     secret,

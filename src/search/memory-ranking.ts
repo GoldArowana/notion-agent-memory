@@ -4,9 +4,15 @@ import type { MemoryFilter, MemoryRecord } from '../storage/memory-store.js';
 import type { RetrievalInput, SearchHit } from '../storage/retrieval.js';
 import type { SqliteStore } from '../storage/sqlite-store.js';
 import { citation, type HybridSearch, type RankedSearchHit } from './hybrid-search.js';
+import { packRecall, type DetailLevel } from '../service/memory-disclosure.js';
+import type { ConsumeAlerts } from '../service/prospective-memory.js';
+import { isUntrustedPassage, untrustedEnvelope } from '../security/memory-trust.js';
 
 export interface RecallInput {
   query: string;
+  context_query?: string;
+  detail_level?: DetailLevel;
+  max_tokens?: number;
   scope?: string;
   tiers?: MemoryTier[];
   modality?: Modality;
@@ -18,6 +24,7 @@ export interface RecallInput {
 }
 
 export interface BootstrapInput {
+  context_query?: string;
   scope?: string;
   max_tokens?: number;
 }
@@ -74,12 +81,14 @@ function clip(text: string, bytes: number) {
 }
 
 type Access = { page_id: string; scope: string; count: number; at: string };
-type MemoryHit = SearchHit & {
+export type MemoryHit = SearchHit & {
   memory: Omit<MemoryRecord, keyof SearchHit>;
   memory_score: number;
   activation: number;
   relevance: number;
-  matched_via: 'retrieval' | 'supersedes';
+  matched_via: 'retrieval' | 'supersedes' | 'ppr';
+  graph_activation?: number;
+  graph_hops?: number;
   retrieval: RankedSearchHit['retrieval'] | null;
   additional_citations: ReturnType<typeof citation>[];
 };
@@ -92,7 +101,7 @@ export class MemoryRanking {
   private retryMs = 100;
 
   constructor(
-    private readonly store: Pick<SqliteStore, 'memory' | 'retrieval'>,
+    private readonly store: Pick<SqliteStore, 'memory' | 'retrieval' | 'disclosure'>,
     private readonly hybrid: Pick<HybridSearch, 'search'>,
     options: RankingOptions = {},
   ) {
@@ -102,7 +111,7 @@ export class MemoryRanking {
       throw new Error('Memory half-lives must be positive and finite');
   }
 
-  async recall(input: RecallInput) {
+  async recall(input: RecallInput, consume?: ConsumeAlerts) {
     const query = input.query.trim();
     if (!query) throw new Error('Memory recall requires a query');
     const limit = bounded(input.limit ?? 10, 100);
@@ -125,19 +134,28 @@ export class MemoryRanking {
       ...(input.modality ? { modality: input.modality } : {}),
     };
     const matches = await this.hybrid.search(search);
-    const result = this.store.retrieval.withSnapshot(() => {
-      const finalTime = input.as_of_iso === undefined ? this.now() : at;
-      const verified = { ...memory, as_of_iso: new Date(finalTime).toISOString() };
-      return this.assemble(
-        matches,
-        { ...search, memory: verified },
-        verified,
-        finalTime,
-        limit,
-        history,
-      );
-    });
-    if (input.reinforce !== false && result.hits.length) this.rememberAccess(result.hits);
+    const fire =
+      input.context_query && !history && input.as_of_iso === undefined ? consume : undefined;
+    const { result, access } = this.store.retrieval.withSnapshot(
+      () => {
+        const finalTime = input.as_of_iso === undefined ? this.now() : at;
+        const verified = { ...memory, as_of_iso: new Date(finalTime).toISOString() };
+        const ranked = this.assemble(
+          matches,
+          { ...search, memory: verified },
+          verified,
+          finalTime,
+          limit,
+          history,
+          input.as_of_iso !== undefined,
+        );
+        const result = packRecall(ranked, this.store.disclosure, input, fire);
+        const delivered = new Set(result.hits.map((h) => h.page_id));
+        return { result, access: ranked.hits.filter((h) => delivered.has(h.page_id)) };
+      },
+      fire ? 'write' : 'read',
+    );
+    if (input.reinforce !== false && access.length) this.rememberAccess(access);
     return result;
   }
 
@@ -148,6 +166,7 @@ export class MemoryRanking {
     at: number,
     limit: number,
     history: boolean,
+    historical: boolean,
   ) {
     const { retrieval } = this.store;
     const pages = new Map(
@@ -194,6 +213,7 @@ export class MemoryRanking {
         additional_citations: [],
         memory: {
           memory_tier: m.memory_tier,
+          trust_tier: m.trust_tier,
           epistemic_status: m.epistemic_status,
           importance: m.importance,
           confidence: m.confidence,
@@ -237,14 +257,63 @@ export class MemoryRanking {
       ranked.additional_citations = citations;
       hits.set(h.page_id, ranked);
     }
-    const ranked = [...hits.values()]
+    const seedsByRelevance = [...hits.values()]
+      .filter((h) => h.relevance > 0 && !isUntrustedPassage(h.memory.trust_tier, h))
       .sort(
         (a, b) =>
-          b.memory_score - a.memory_score ||
-          b.relevance - a.relevance ||
-          a.page_id.localeCompare(b.page_id),
-      )
-      .slice(0, limit);
+          b.relevance - a.relevance || b.score - a.score || a.page_id.localeCompare(b.page_id),
+      );
+    const activationScores = retrieval.ppr.spread(
+      seedsByRelevance,
+      memory,
+      search.modality,
+      historical,
+    );
+    const peak = activationScores[0]?.probability ?? 1;
+    const extra = activationScores
+      .filter((a) => !hits.has(a.page_id))
+      .slice(0, Math.min(64, limit * 2 + 8));
+    if (extra.length) {
+      const ids = extra.map((a) => a.page_id);
+      const records = new Map(
+        this.store.memory.list({ ...memory, page_ids: ids }).map((m) => [m.page_id, m]),
+      );
+      for (const h of retrieval.representativeHits(ids, search)) {
+        const record = records.get(h.page_id);
+        if (!record) continue;
+        const hit = scored(h, record, 0);
+        hit.matched_via = 'ppr';
+        hits.set(h.page_id, hit);
+      }
+    }
+    for (const activated of activationScores) {
+      const h = hits.get(activated.page_id);
+      if (!h) continue;
+      h.graph_activation = activated.probability;
+      h.graph_hops = activated.hops;
+      // Give graph-only pages a relevance signal; direct evidence remains dominant.
+      const association = activated.probability / peak;
+      const gain = (1 - h.relevance) * (h.matched_via === 'ppr' ? 0.65 : 0.15) * association;
+      h.relevance += gain;
+      h.memory_score += 0.65 * gain;
+    }
+    const ordered = [...hits.values()].sort(
+      (a, b) =>
+        b.memory_score - a.memory_score ||
+        b.relevance - a.relevance ||
+        a.page_id.localeCompare(b.page_id),
+    );
+    const ranked = ordered.slice(0, limit);
+    // Preserve a supported multi-hop association in a broad result page even if lexical
+    // duplicates occupy every slot. Narrow and exact single-result lookups keep their direct answer.
+    const bridge = (h: MemoryHit) =>
+      h.matched_via === 'ppr' &&
+      (h.graph_hops ?? 0) >= 2 &&
+      (h.graph_activation ?? 0) >= 0.05 * peak;
+    if (limit >= 3 && ranked.length === limit && !ranked.some(bridge)) {
+      const hidden = ordered.slice(limit).find(bridge);
+      if (hidden) ranked[limit - 1] = hidden;
+    }
     const seeds = ranked.map((h) => h.page_id);
     // Only if ordinary recall has no hits, try old terminology locally. Historical
     // passages are not supplied to a provider or presented as current memories.
@@ -282,69 +351,97 @@ export class MemoryRanking {
     };
   }
 
-  bootstrap(input: BootstrapInput = {}) {
+  bootstrap(input: BootstrapInput = {}, consume?: ConsumeAlerts) {
     const budget = bounded(input.max_tokens ?? 2000, 32768);
     const at = this.now();
-    return this.store.retrieval.withSnapshot(() => {
-      const filter = {
-        as_of_iso: new Date(at).toISOString(),
-        ...(input.scope === undefined ? {} : { scope: input.scope }),
-      };
-      // Every emitted line consumes at least its tier prefix, even with an empty title or body.
-      const core = this.store.memory.bootstrapCore(
-        filter,
-        Math.max(1, Math.ceil(budget / '[core ] '.length)),
-      );
-      const lines: string[] = [];
-      let used = 0,
-        includedCore = 0;
-      const add = (
-        m: Pick<MemoryRecord, 'scope' | 'title' | 'page_id' | 'memory_tier'>,
-        share: number,
-      ) => {
-        const separator = lines.length ? 1 : 0;
-        const left = budget - used - separator;
-        const prefix = '[' + m.memory_tier + ' ' + m.page_id + '] ';
-        if (Buffer.byteLength(prefix) + 4 > left) return false;
-        const available = Math.min(left, Math.max(Buffer.byteLength(prefix) + 4, share));
-        const title = m.title.replace(/\s+/gu, ' ').trim();
-        const samples = this.store.retrieval
-          .pageSamples(m.page_id, 3, { scope: m.scope })
-          .map((s) => s.replace(/\s+/gu, ' ').trim())
-          .filter((s) => s && s !== title);
-        const line =
-          prefix +
-          clip(
-            [title, ...new Set(samples)].filter(Boolean).join(' — '),
-            available - Buffer.byteLength(prefix),
-          );
-        lines.push(line);
-        used += separator + Buffer.byteLength(line);
-        return true;
-      };
-      for (const [i, m] of core.rows.entries()) {
-        const share = Math.floor((budget - used) / (core.total - i)) - 1;
-        if (!add(m, share)) break;
-        includedCore++;
-      }
-      const remaining = budget - used - (lines.length ? 1 : 0);
-      if (includedCore === core.total && remaining >= '[episodic ] '.length + 4) {
-        const others = this.store.memory.bootstrapRecent(
+    return this.store.retrieval.withSnapshot(
+      () => {
+        const alerts = input.context_query && consume ? consume(budget) : [];
+        const alertCost = alerts.length ? Buffer.byteLength(JSON.stringify(alerts)) : 0;
+        const textBudget = budget - alertCost;
+        const warnings = new Set<string>();
+        const filter = {
+          as_of_iso: new Date(at).toISOString(),
+          ...(input.scope === undefined ? {} : { scope: input.scope }),
+        };
+        // Every emitted line consumes at least its tier prefix, even with an empty title or body.
+        const core = this.store.memory.bootstrapCore(
           filter,
-          Math.ceil(remaining / '[episodic ] '.length),
-          this.halfLives,
+          Math.max(1, Math.ceil(textBudget / '[core ] '.length)),
         );
-        for (const m of others) if (!add(m, 512)) break;
-      }
-      return {
-        context: lines.join('\n'),
-        tokens_used: used,
-        token_accounting: 'utf8_bytes_upper_bound' as const,
-        included_core: includedCore,
-        omitted_core: core.total - includedCore,
-        included_other: lines.length - includedCore,
-      };
-    });
+        const lines: string[] = [];
+        let used = 0,
+          includedCore = 0;
+        const add = (
+          m: Pick<MemoryRecord, 'scope' | 'title' | 'page_id' | 'memory_tier'>,
+          share: number,
+        ) => {
+          const separator = lines.length ? 1 : 0;
+          const left = textBudget - used - separator;
+          const prefix = '[' + m.memory_tier + ' ' + m.page_id + '] ';
+          if (Buffer.byteLength(prefix) + 4 > left) return false;
+          const available = Math.min(left, Math.max(Buffer.byteLength(prefix) + 4, share));
+          const title = m.title.replace(/\s+/gu, ' ').trim();
+          const samples = this.store.retrieval
+            .pageSamples(m.page_id, 3, { scope: m.scope })
+            .map((s) => s.replace(/\s+/gu, ' ').trim())
+            .filter((s) => s && s !== title);
+          const allowance = available - Buffer.byteLength(prefix);
+          const body = [title, ...new Set(samples)].filter(Boolean).join(' — ');
+          let passage = clip(body, allowance);
+          if (this.store.disclosure.untrustedBootstrap(m.page_id)) {
+            const source = 'https://www.notion.so/' + m.page_id.replaceAll('-', '');
+            // Clip the quoted body before escaping, preserving the closing tag even
+            // for an input made entirely of XML metacharacters or non-BMP scalars.
+            const points = [...passage];
+            let lo = 0,
+              hi = points.length;
+            while (lo < hi) {
+              const mid = Math.ceil((lo + hi) / 2);
+              if (
+                Buffer.byteLength(untrustedEnvelope(points.slice(0, mid).join(''), source).text) <=
+                allowance
+              )
+                lo = mid;
+              else hi = mid - 1;
+            }
+            if (!lo) return false;
+            const quoted = untrustedEnvelope(points.slice(0, lo).join(''), source);
+            for (const warning of quoted.warnings) warnings.add(warning);
+            passage = quoted.text;
+          }
+          const line = prefix + passage;
+          lines.push(line);
+          used += separator + Buffer.byteLength(line);
+          return true;
+        };
+        for (const [i, m] of core.rows.entries()) {
+          const share = Math.floor((textBudget - used) / (core.total - i)) - 1;
+          if (!add(m, share)) break;
+          includedCore++;
+        }
+        const remaining = textBudget - used - (lines.length ? 1 : 0);
+        if (includedCore === core.total && remaining >= '[episodic ] '.length + 4) {
+          const others = this.store.memory.bootstrapRecent(
+            filter,
+            Math.ceil(remaining / '[episodic ] '.length),
+            this.halfLives,
+          );
+          for (const m of others) if (!add(m, 512)) break;
+        }
+        return {
+          context: lines.join('\n'),
+          tokens_used: used + alertCost,
+          warnings: [...warnings],
+          triggered_prospective_memories: alerts,
+          token_accounting: 'utf8_bytes_upper_bound' as const,
+          included_core: includedCore,
+          omitted_core: core.total - includedCore,
+          included_other: lines.length - includedCore,
+        };
+      },
+      input.context_query && consume ? 'write' : 'read',
+    );
   }
 
   private rememberAccess(hits: MemoryHit[]) {

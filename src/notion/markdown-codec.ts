@@ -1,6 +1,6 @@
-import { normalizeId } from '../domain/types.js';
+import { normalizeId, type Block } from '../domain/types.js';
 import type { AstBlock, AstSpan, Json } from './ast.js';
-import { plainSpans } from './ast.js';
+import { astFromBlocks, plainSpans } from './ast.js';
 import { parseInline, renderInline } from './inline-codec.js';
 
 type MediaNode = Extract<AstBlock, { hosting_type: string }>;
@@ -12,6 +12,18 @@ const listLine = /^(?:([-+*])|(\d+[.)])) (?:\[([ xX])\] )?(.*)$/;
 const fenceLine = /^(\x60{3,}|~{3,})(.*)$/;
 const headingLine = /^(#{1,3})(?: (.*)|$)/;
 const tableDelimiter = /^\s*:?-{3,}:?\s*$/;
+
+/** Memory citations stay usable after a signed origin URL expires. */
+export function renderMemoryMarkdown(blocks: Block[]) {
+  const ast = astFromBlocks(blocks);
+  const pending = [...ast];
+  while (pending.length) {
+    const node = pending.pop()!;
+    if ('hosting_type' in node && node.id) node.url = 'notion://asset/' + node.id;
+    for (const child of node.children) pending.push(child);
+  }
+  return renderMarkdown(ast);
+}
 
 function inline(spans: readonly AstSpan[]): string {
   return renderInline(spans)

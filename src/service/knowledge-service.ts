@@ -32,6 +32,8 @@ import type { HybridSearch } from '../search/hybrid-search.js';
 import { draftText, findSimilarOrConflicts, type GovernanceInput } from './governance.js';
 import { ingestMedia, type IngestMediaInput, type NativeMedia } from './media-ingestion.js';
 import { replayResult } from './write-receipt.js';
+import { contentProvenance } from '../security/write-provenance.js';
+import type { WriteTrust } from '../security/memory-trust.js';
 
 export interface KnowledgeApi extends SyncApi {
   createPage(
@@ -49,8 +51,14 @@ export interface KnowledgeApi extends SyncApi {
     parentId: string,
     markdown: string,
     position?: 'end' | { after: string },
+    beforeSend?: () => void,
   ): Promise<ReconcileStats>;
-  appendMedia?(parentId: string, media: NativeMedia, afterBlockId?: string): Promise<string>;
+  appendMedia?(
+    parentId: string,
+    media: NativeMedia,
+    afterBlockId?: string,
+    beforeSend?: () => void,
+  ): Promise<string>;
   archivePage(id: string): Promise<{ id: string }>;
 }
 
@@ -317,7 +325,12 @@ export class KnowledgeService {
         (parent, media, after) => {
           if (!this.api.appendMedia)
             throw new DefinitiveWriteError('Notion adapter cannot attach media');
-          return this.api.appendMedia(parent, media, after);
+          const check = () => {
+            if (this.store.memory.get(id)?.memory_tier === 'core')
+              throw new DefinitiveWriteError('External media cannot be attached to a core memory');
+          };
+          check();
+          return this.api.appendMedia(parent, media, after, check);
         },
         async () => {
           const revision = this.store.pageRevision(id);
@@ -325,6 +338,11 @@ export class KnowledgeService {
           await this.api.validateSchema(page.source.data_source_id);
           if (!this.store.isSourceActive(page.source.data_source_id))
             throw new Error('Page is outside the active data sources');
+          if (
+            page.source.memory_tier === 'core' ||
+            this.store.memory.get(id)?.memory_tier === 'core'
+          )
+            throw new DefinitiveWriteError('External media cannot be attached to a core memory');
           return { page, revision };
         },
         (revision) => this.fetchBoundPage(id, revision),
@@ -381,15 +399,18 @@ export class KnowledgeService {
 
   async createPage(
     input: CreateInput,
-    options: { origin?: 'memory' | 'capture'; beforeDispatch?: () => void } = {},
+    options: {
+      origin?: 'memory' | 'capture';
+      beforeDispatch?: () => void;
+      writeTrust?: WriteTrust;
+    } = {},
   ) {
     validateContent(input);
     const { dedup_check, ...fields } = input;
     return this.write(
       'create',
       input,
-      async () => {
-        options.beforeDispatch?.();
+      async (_, beforeDispatch) => {
         // Record the parent before deep block appends. Existing adapters may first
         // report the page ID in their final response.
         let observed: string | undefined;
@@ -406,7 +427,7 @@ export class KnowledgeService {
             : options.origin === 'memory'
               ? { ...fields, allowMissingEmptyScope: true }
               : fields,
-          options.beforeDispatch,
+          beforeDispatch,
           observe,
         );
         observe(result.id);
@@ -428,19 +449,29 @@ export class KnowledgeService {
           }
         : undefined,
       options.origin === 'capture' ? 'episodic' : undefined,
+      options.origin === 'capture' ? 'external_untrusted' : options.writeTrust,
+      options.beforeDispatch,
     );
   }
 
-  async updatePage(input: UpdateInput, options: { beforeDispatch?: () => void } = {}) {
+  async updatePage(
+    input: UpdateInput,
+    options: { beforeDispatch?: () => void; writeTrust?: WriteTrust } = {},
+  ) {
     validateContent(input);
     if (!hasPageProperties(input) && input.markdown === undefined && !input.blocks?.length) {
       throw new Error('Update requires at least one page property or block');
     }
     const id = normalizeId(input.page_id);
-    return this.write('update', { ...input, page_id: id }, (current) => {
-      options.beforeDispatch?.();
-      return this.api.updatePage(id, input, current, options.beforeDispatch);
-    });
+    return this.write(
+      'update',
+      { ...input, page_id: id },
+      (current, beforeDispatch) => this.api.updatePage(id, input, current, beforeDispatch),
+      undefined,
+      undefined,
+      options.writeTrust,
+      options.beforeDispatch,
+    );
   }
 
   async appendBlocks(input: AppendBlocksInput) {
@@ -454,9 +485,14 @@ export class KnowledgeService {
         ? {}
         : { target_block_id: normalizeId(input.target_block_id) }),
     };
-    return this.write('append', normalized, async (current) => {
+    return this.write('append', normalized, async (current, beforeDispatch) => {
       const { parent, position } = appendDestination(current!, normalized.target_block_id);
-      const telemetry = await this.api.appendSection(parent, input.markdown, position);
+      const telemetry = await this.api.appendSection(
+        parent,
+        input.markdown,
+        position,
+        beforeDispatch,
+      );
       return { id, telemetry };
     });
   }
@@ -500,21 +536,30 @@ export class KnowledgeService {
     action: Action,
     input: CreateInput | UpdateInput | ArchiveInput | AppendBlocksInput,
     mutate: (
-      current?: PageSnapshot,
+      current: PageSnapshot | undefined,
+      beforeDispatch: () => void,
     ) => Promise<{ id: string; telemetry?: ReconcileStats; noChanges?: true }>,
     preCreateCheck?: () => Promise<T | null>,
     captureTier?: 'episodic',
+    suppliedTrust?: WriteTrust,
+    guard?: () => void,
   ): Promise<WriteResult | T> {
     if (!this.options.enableWrites) throw new Error('Writes are disabled');
     const operationId = normalizeId(input.operation_id);
     const target = 'page_id' in input ? input.page_id : null;
+    const fields: PageFields = action === 'archive' ? {} : (input as PageFields);
+    const classify = contentProvenance(fields);
+    const currentTrust = (): WriteTrust =>
+      suppliedTrust === 'external_untrusted' ? 'external_untrusted' : classify(this.store);
     const hash = canonicalHash({ ...input, action, operation_id: operationId });
     const execute = async () => {
+      const trust = currentTrust();
       const { fresh, operation } = this.store.claimOperation(
         operationId,
         hash,
         action === 'append' ? 'update' : action,
         target,
+        trust,
       );
       if (!fresh) {
         const receipt = replayResult<WriteResult>(operation);
@@ -556,7 +601,30 @@ export class KnowledgeService {
       let telemetry: ReconcileStats | undefined;
       let confirmedSnapshot: PageSnapshot | undefined;
       try {
-        const response = await mutate(current);
+        const beforeDispatch = () => {
+          const prior = target ? this.store.memory.get(target) : null;
+          const core =
+            fields.memory_tier === undefined
+              ? prior?.memory_tier === 'core' || current?.source.memory_tier === 'core'
+              : fields.memory_tier === 'core';
+          if (action !== 'archive' && core) {
+            if (trust === 'external_untrusted' || prior?.trust_tier === 'external_untrusted')
+              throw new DefinitiveWriteError(
+                'External material cannot be written into a core memory',
+              );
+            if (current && (!prior || current.source.content_hash !== prior.content_hash))
+              throw new PageVersionConflictError(
+                'Sync the current page edition before changing a core memory',
+              );
+          }
+          if (trust !== 'external_untrusted' && currentTrust() === 'external_untrusted')
+            throw new PageVersionConflictError(
+              'Referenced memory provenance changed before dispatch',
+            );
+          guard?.();
+        };
+        beforeDispatch();
+        const response = await mutate(current, beforeDispatch);
         id = normalizeId(response.id);
         telemetry = response.telemetry;
         if (response.noChanges) confirmedSnapshot = current;
@@ -585,10 +653,16 @@ export class KnowledgeService {
           if (action === 'archive')
             return this.store.commitSyncRead(id, guardedRevision, null).applied;
           if (confirmedSnapshot)
-            return this.store.commitSyncRead(id, guardedRevision, confirmedSnapshot).applied;
+            return this.store.commitSyncRead(
+              id,
+              guardedRevision,
+              confirmedSnapshot,
+              undefined,
+              operationId,
+            ).applied;
           const revision = this.store.pageRevision(id);
           const page = await this.fetchBoundPage(id, revision);
-          return this.store.commitSyncRead(id, revision, page).applied;
+          return this.store.commitSyncRead(id, revision, page, undefined, operationId).applied;
         };
         result.cache_refreshed =
           action === 'create' ? await this.syncEngine.withPage(id, refresh) : await refresh();

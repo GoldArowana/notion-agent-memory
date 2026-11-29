@@ -18,6 +18,9 @@ import { createMcpServer } from './mcp/server.js';
 import { NotionApiClient } from './notion/api-client.js';
 import { KnowledgeService } from './service/knowledge-service.js';
 import { MemoryLifecycle } from './service/memory-lifecycle.js';
+import { MemoryExpansion } from './service/memory-expansion.js';
+import { ProspectiveMemory } from './service/prospective-memory.js';
+import type { MemoryTools } from './mcp/memory-tools.js';
 import { Consolidation } from './service/consolidation.js';
 import { SqliteStore } from './storage/sqlite-store.js';
 import { SyncScheduler, runSyncJob } from './sync/scheduler.js';
@@ -92,9 +95,20 @@ async function main() {
   const ranking = new MemoryRanking(store, hybrid, config.memoryRanking);
   const lifecycle = new MemoryLifecycle(store, service, model);
   const reflection = new Consolidation(store, lifecycle, model, config.enableWrites);
-  const memory = {
-    bootstrap: ranking.bootstrap.bind(ranking),
-    recall: ranking.recall.bind(ranking),
+  const expansion = new MemoryExpansion(store, vault, config.maxBytes);
+  const prospective = new ProspectiveMemory(
+    store,
+    lifecycle,
+    retrievalProvider,
+    config.enableWrites,
+  );
+  const memory: MemoryTools = {
+    bootstrap: async (input) =>
+      ranking.bootstrap(input, input.context_query ? await prospective.prepare(input) : undefined),
+    recall: async (input) =>
+      ranking.recall(input, input.context_query ? await prospective.prepare(input) : undefined),
+    expand: expansion.expand.bind(expansion),
+    armTrigger: prospective.arm.bind(prospective),
     remember: lifecycle.remember.bind(lifecycle),
     supersede: lifecycle.supersede.bind(lifecycle),
     consolidateMemories: reflection.consolidateMemories.bind(reflection),

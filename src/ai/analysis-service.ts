@@ -1,14 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { randomUUID } from 'node:crypto';
+import { withVerifiedFile } from '../assets/verified-file.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AssetVault } from '../assets/vault.js';
 import { normalizeId } from '../domain/types.js';
-import type { AssetBlob, LocalAsset, StoredAsset } from '../storage/asset-store.js';
+import type { LocalAsset, StoredAsset } from '../storage/asset-store.js';
 import type { SqliteStore } from '../storage/sqlite-store.js';
 import { runWithLease, type ClaimedJob } from '../storage/sync-jobs.js';
 import type { Extraction, MultimodalProvider, PerceptionInput } from './provider.js';
@@ -67,41 +62,6 @@ class AnalysisFailure extends Error {
     readonly telemetry: AnalysisTelemetry,
   ) {
     super(message);
-  }
-}
-
-/** No dangling vault path or presigned URL is ever handed to an AI backend. */
-async function withVerifiedFile<T>(
-  vault: AssetVault,
-  blob: AssetBlob,
-  maxBytes: number,
-  signal: AbortSignal,
-  work: (path: string) => Promise<T>,
-): Promise<T> {
-  if (blob.storage_backend !== vault.backend || blob.byte_size <= 0 || blob.byte_size > maxBytes)
-    throw new Error('Asset cannot be read from this vault or exceeds the configured size limit.');
-  const dir = await mkdtemp(join(tmpdir(), 'notion-ai-'));
-  const path = join(dir, 'input.' + (blob.storage_key.match(/\.([a-z0-9]{1,16})$/)?.[1] ?? 'bin'));
-  try {
-    const digest = createHash('sha256');
-    let size = 0;
-    const check = new Transform({
-      transform(chunk: Buffer, _encoding, done) {
-        size += chunk.length;
-        if (size > blob.byte_size) return done(new Error('Unexpected length of vault object'));
-        digest.update(chunk);
-        done(null, chunk);
-      },
-    });
-    const source = await vault.createReadStream(blob.storage_key);
-    await pipeline(source, check, createWriteStream(path, { flags: 'wx', mode: 0o600 }), {
-      signal,
-    });
-    if (size !== blob.byte_size || digest.digest('hex') !== blob.sha256)
-      throw new Error('Vault object does not match its stored checksum.');
-    return await work(path);
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 }
 

@@ -157,7 +157,7 @@ export class HybridSearch {
     hits.sort(compare);
     const pageIds = [...new Set(hits.map((h) => h.page_id))];
     const signals =
-      mode === 'hybrid'
+      mode === 'hybrid' && !input.memory
         ? this.store.retrieval.graphSignals(pageIds, pageIds.slice(0, 3))
         : undefined;
     const now = this.now();

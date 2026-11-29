@@ -17,8 +17,10 @@ export function workspace(t, { extras = 0 } = {}) {
   const file = join(dir, 'cache.sqlite');
   const ids = Array.from({ length: extras + 1 }, () => randomUUID());
   const pages = new Map();
+  const author = { object: 'user', type: 'person', id: randomUUID() };
   const children = new Map();
   const denied = new Set();
+  const users = new Map([[author.id, author]]);
   const calls = [];
   const controls = { incompleteSource: null, maxPageSize: 100 };
   const connections = new Set();
@@ -35,6 +37,8 @@ export function workspace(t, { extras = 0 } = {}) {
     const result = {
       id: randomUUID(),
       object: 'page',
+      created_by: author,
+      last_edited_by: author,
       last_edited_time: edited,
       parent: { type: 'data_source_id', data_source_id: source },
       in_trash: false,
@@ -81,12 +85,16 @@ export function workspace(t, { extras = 0 } = {}) {
         const body = init.body ? JSON.parse(init.body) : {};
         const projected = url.searchParams.getAll('filter_properties');
         calls.push({ category, id, action, body, projected, method: init.method });
+        if (category === 'users' && init.method === 'GET') {
+          return users.has(id) ? Response.json(users.get(id)) : Response.json({}, { status: 403 });
+        }
         if (category === 'data_sources' && ids.includes(id)) {
           if (action === undefined)
             return Response.json({
               object: 'data_source',
               id,
               properties: {
+                ...controls.schema,
                 Name: { id: 'title', name: 'Name', type: 'title', title: {} },
                 Related: {
                   id: 'rel',
@@ -155,7 +163,7 @@ export function workspace(t, { extras = 0 } = {}) {
         throw new Error('Unexpected simulated Notion request ' + init.method + ' ' + url.pathname);
       },
     });
-    return { store, service: new KnowledgeService(store, api, options) };
+    return { store, api, service: new KnowledgeService(store, api, options) };
   }
-  return { ids, file, page, block, denied, calls, controls, start };
+  return { ids, file, page, block, denied, users, calls, controls, start };
 }

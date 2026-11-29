@@ -9,6 +9,18 @@ export const isCurrentChunk = `(u.asset_id IS NULL OR EXISTS(
   SELECT 1 FROM media_assets m JOIN blob_ai_extractions e USING(blob_sha256)
   WHERE m.asset_id=u.asset_id AND m.ai_revision=e.revision))`;
 
+/** Use with content_chunks AS u and media_assets AS m joined on the citing block.
+ * Legacy text chunks can carry OCR even when their own asset_id is NULL. */
+export const isExternalMediaChunk =
+  "(u.asset_id IS NOT NULL OR m.hosting_type='external' OR m.transcript_or_ocr<>'') IS 1";
+
+/** Canonical L2 passage shared by recall and paged expansion. Native media
+ * links to its stable block binding, extracted segments retain verbatim text. */
+export const fullChunkText = `CASE WHEN u.asset_id IS NULL AND m.asset_id IS NOT NULL THEN
+    coalesce(nullif(b.plain_text,'')||char(10),'')||'notion://asset/'||m.block_id
+  WHEN u.asset_id IS NULL AND b.block_id IS NOT NULL THEN
+    coalesce(nullif(b.markdown_fragment,''),u.content_text) ELSE u.content_text END`;
+
 // Search rowids survive migrations. FTS indexes segmented text while content_chunks
 // retains verbatim text for citations and embeddings.
 const chunkSchema = `

@@ -25,6 +25,7 @@ const readTools = [
   'kb_sync',
   'memory_bootstrap',
   'memory_consolidate',
+  'memory_expand',
   'memory_recall',
 ];
 
@@ -93,7 +94,7 @@ function unpack(reply) {
   return JSON.parse(reply.result.content[0].text);
 }
 
-test('modern stdio exposes fourteen tools in read-only mode and rejects remote writes', async (t) => {
+test('modern stdio exposes fifteen tools in read-only mode and rejects remote writes', async (t) => {
   const { rpc } = await launch(t, false);
   const _meta = {
     'io.modelcontextprotocol/protocolVersion': '2026-07-28',
@@ -107,6 +108,11 @@ test('modern stdio exposes fourteen tools in read-only mode and rejects remote w
     JSON.stringify(listed),
   );
   const status = unpack(await rpc('tools/call', { _meta, name: 'kb_status', arguments: {} }));
+  for (const name of ['memory_recall', 'memory_bootstrap']) {
+    const hints = listed.result.tools.find((tool) => tool.name === name).annotations;
+    assert.equal(hints.readOnlyHint, false);
+    assert.equal(hints.idempotentHint, false);
+  }
   assert.equal(status.writes_enabled, false);
   assert.deepEqual(status.embeddings, {
     totalChunks: 0,
@@ -146,7 +152,7 @@ test('modern stdio exposes fourteen tools in read-only mode and rejects remote w
   assert.ok(denied.error || denied.result?.isError);
 });
 
-test('legacy stdio client discovers twenty-one tools and exercises page and graph operations against native Notion payloads', async (t) => {
+test('legacy stdio client discovers twenty-three tools and exercises page and graph operations against native Notion payloads', async (t) => {
   const { rpc, send } = await launch(t, true);
   const init = await rpc('initialize', {
     protocolVersion: '2025-11-25',
@@ -165,6 +171,7 @@ test('legacy stdio client discovers twenty-one tools and exercises page and grap
       'kb_update_page',
       'kb_append_blocks',
       'kb_archive_page',
+      'memory_arm_trigger',
       'memory_remember',
       'memory_supersede',
     ].sort(),

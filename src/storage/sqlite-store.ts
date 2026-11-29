@@ -26,6 +26,9 @@ import { VectorStore } from '../search/vector-store.js';
 import { MemoryStore } from './memory-store.js';
 import { MemoryOperations } from './memory-operations.js';
 import { ConsolidationStore } from './memory-consolidation-store.js';
+import { DisclosureStore } from './disclosure-store.js';
+import { ProspectiveStore } from './prospective-store.js';
+import { MemoryTrust, type PriorTrust, type WriteTrust } from '../security/memory-trust.js';
 
 export type DataSourceRole = 'sources' | 'notes' | 'entities' | 'general';
 export interface DataSourceRecord {
@@ -51,6 +54,7 @@ interface Operation {
   result_json: string | null;
   action: Action;
   target_page_id: string | null;
+  write_trust?: WriteTrust | null;
 }
 
 function upsertSql(table: string, columns: string[]): string {
@@ -100,7 +104,10 @@ export class SqliteStore {
   readonly memory: MemoryStore;
   readonly memoryOperations: MemoryOperations;
   readonly consolidation: ConsolidationStore;
+  readonly disclosure: DisclosureStore;
+  readonly prospective: ProspectiveStore;
   private readonly chunks: ContentChunks;
+  private readonly trust: MemoryTrust;
   private readonly statements = new Map<string, StatementSync>();
 
   constructor(path: string, options: { mirrorExternalMedia?: boolean } = {}) {
@@ -111,11 +118,14 @@ export class SqliteStore {
     this.db = new DatabaseSync(path);
     try {
       initialize(this.db);
+      this.trust = new MemoryTrust(this.db);
       ensureSourceScope(this.db);
       this.graph = new KnowledgeGraph(this.db);
       this.memory = new MemoryStore(this.db);
       this.memoryOperations = new MemoryOperations(this.db);
       this.consolidation = new ConsolidationStore(this.db);
+      this.disclosure = new DisclosureStore(this.db, (id) => this.readPageBlocks(id));
+      this.prospective = new ProspectiveStore(this.db);
       const mirrorExternalMedia = options.mirrorExternalMedia ?? true;
       this.jobs = new SyncJobs(this.db, Date.now, { mirrorExternalMedia });
       this.chunks = new ContentChunks(this.db);
@@ -222,7 +232,7 @@ export class SqliteStore {
       })
     | null {
     const row = this.stmt(
-      `SELECT s.data_source_id,s.status,s.last_edited_time,s.properties_hash,s.sync_revision
+      `SELECT s.data_source_id,s.status,s.last_edited_time,CASE WHEN s.trust_provisional=1 THEN '' ELSE s.properties_hash END AS properties_hash,s.sync_revision
       FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE page_id=? AND d.enabled=1`,
     ).get(normalizeId(pageId));
     return row
@@ -264,6 +274,8 @@ export class SqliteStore {
     expectedRevision: string | null,
     snapshot: PageSnapshot | null,
     attachment?: AssetAttachment,
+    writeOperationId?: string,
+    afterSnapshot?: () => void,
   ): { applied: boolean; archived: number; edges: number } {
     const pageId = normalizeId(id);
     if (snapshot && normalizeId(snapshot.source.page_id) !== pageId)
@@ -272,12 +284,22 @@ export class SqliteStore {
       if (this.pageRevision(pageId) !== expectedRevision) {
         return { applied: false, archived: 0, edges: 0 };
       }
-      if (snapshot)
-        return {
-          applied: true,
-          archived: 0,
-          edges: this.storePage(snapshot, attachment),
-        };
+      if (snapshot && expectedRevision !== null) {
+        const previous = this.stmt('SELECT last_edited_time FROM sources WHERE page_id=?').get(
+          pageId,
+        );
+        if (
+          previous &&
+          Date.parse(snapshot.source.last_edited_time) <
+            Date.parse(String(previous.last_edited_time))
+        )
+          return { applied: false, archived: 0, edges: 0 };
+      }
+      if (snapshot) {
+        const edges = this.storePage(snapshot, attachment, writeOperationId);
+        afterSnapshot?.();
+        return { applied: true, archived: 0, edges };
+      }
       const archived = this.archive(pageId);
       if (!archived) {
         // A second 404 also advances the fence while an older restoration request is in flight.
@@ -295,14 +317,18 @@ export class SqliteStore {
     });
   }
 
-  private storePage(page: PageSnapshot, attachment?: AssetAttachment): number {
+  private storePage(
+    page: PageSnapshot,
+    attachment?: AssetAttachment,
+    writeOperationId?: string,
+  ): number {
     const source = page.source;
     const pageId = normalizeId(source.page_id);
     const sourceId = normalizeId(source.data_source_id);
     const paths = headingPaths(page.blocks);
     const previous = this.stmt(
-      'SELECT s.status,s.raw_properties_json FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE s.page_id=?',
-    ).get(pageId);
+      'SELECT s.status,s.raw_properties_json,s.content_hash,s.last_edited_time,s.trust_tier,s.trust_provisional FROM sources s JOIN active_data_sources d USING(data_source_id) WHERE s.page_id=?',
+    ).get(pageId) as (PriorTrust & { status: string; raw_properties_json: string }) | undefined;
     const restored = previous?.status === 'archived';
     const propertiesJson = JSON.stringify(source.raw_properties);
     // Standalone imports can initialize an empty cache from their first page.
@@ -329,12 +355,19 @@ export class SqliteStore {
       propertiesJson,
       page.listing_properties_hash ?? propertiesHash(source.raw_properties),
     );
+    const tier = this.trust.apply(page, previous, writeOperationId);
     this.memory.syncSource(
       pageId,
       source.kind,
       source.last_edited_time,
       source.synced_at,
-      source,
+      {
+        ...source,
+        ...(tier === 'external_untrusted' && source.memory_tier === 'core'
+          ? { memory_tier: 'semantic' }
+          : {}),
+        ...(tier === 'human_verified' ? { confidence: 1 } : {}),
+      },
       source.created_time,
       previous && previous.raw_properties_json !== propertiesJson
         ? clearedMemoryProperties(
@@ -351,6 +384,7 @@ export class SqliteStore {
     });
     // A block move cascades its old asset row. Snapshot eligible enrichment before transferring ownership.
     const incomingIds = JSON.stringify([...paths.keys()]);
+    const displacedPages = new Set<string>();
     const movedMedia = this.stmt(
       `SELECT m.* FROM media_assets m JOIN sources USING(page_id)
       JOIN active_data_sources USING(data_source_id) WHERE m.page_id<>?
@@ -364,10 +398,12 @@ export class SqliteStore {
       const displaced = this.stmt(
         'DELETE FROM blocks WHERE block_id=? AND page_id<>? RETURNING page_id',
       ).get(id, pageId);
-      if (displaced)
+      if (displaced) {
+        displacedPages.add(String(displaced.page_id));
         this.stmt('UPDATE sources SET sync_revision=sync_revision+1 WHERE page_id=?').run(
           displaced.page_id!,
         );
+      }
       this.stmt(saveBlock).run(
         id,
         pageId,
@@ -442,6 +478,8 @@ export class SqliteStore {
     }
     if (source.status === 'archived')
       this.stmt('DELETE FROM content_chunks WHERE page_id=?').run(pageId);
+    for (const id of displacedPages) this.disclosure.refreshPage(id);
+    this.disclosure.refreshPage(pageId);
     return this.graph.replacePage(pageId, source.raw_properties, page.blocks);
   }
 
@@ -452,6 +490,7 @@ export class SqliteStore {
   }
 
   getPage(id: string): PageSnapshot | null {
+    if (this.db.isTransaction) return this.readPage(normalizeId(id));
     return transaction(this.db, () => this.readPage(normalizeId(id)), 'read');
   }
 
@@ -470,6 +509,14 @@ export class SqliteStore {
       tags: JSON.parse(tags_json) as string[],
       raw_properties: properties,
     };
+    return {
+      source,
+      blocks: this.readPageBlocks(pageId),
+      media_assets: this.getMedia(pageId).map((asset) => ({ ...asset })),
+    };
+  }
+
+  private readPageBlocks(pageId: string): Block[] {
     const blockRows = this.stmt(
       'SELECT * FROM blocks WHERE page_id=? ORDER BY position,block_id',
     ).all(pageId) as unknown as BlockRow[];
@@ -491,7 +538,7 @@ export class SqliteStore {
       const nested = children.get(block.block_id) ?? [];
       for (let i = nested.length - 1; i >= 0; i--) stack.push(nested[i]!);
     }
-    return { source, blocks, media_assets: this.getMedia(pageId).map((asset) => ({ ...asset })) };
+    return blocks;
   }
 
   stats(): { sources: number; blocks: number; media_assets: number; pending_media: number } {
@@ -591,6 +638,7 @@ export class SqliteStore {
     hash: string,
     action: Action,
     target: string | null,
+    writeTrust?: WriteTrust,
   ): { fresh: boolean; operation: Operation } {
     const op = normalizeId(id);
     const page = target === null ? null : normalizeId(target);
@@ -598,15 +646,16 @@ export class SqliteStore {
       const now = new Date().toISOString();
       const fresh =
         this.stmt(
-          `INSERT INTO write_operations(operation_id,request_hash,action,target_page_id,state,created_at,updated_at)
-        VALUES (?,?,?,?,'pending',?,?) ON CONFLICT(operation_id) DO NOTHING`,
-        ).run(op, hash, action, page, now, now).changes === 1;
+          `INSERT INTO write_operations(operation_id,request_hash,action,target_page_id,state,created_at,updated_at,write_trust)
+        VALUES (?,?,?,?,'pending',?,?,?) ON CONFLICT(operation_id) DO NOTHING`,
+        ).run(op, hash, action, page, now, now, writeTrust ?? null).changes === 1;
       const operation = this.stmt(
-        'SELECT request_hash,action,target_page_id,state,result_json FROM write_operations WHERE operation_id=?',
+        'SELECT request_hash,action,target_page_id,state,result_json,write_trust FROM write_operations WHERE operation_id=?',
       ).get(op) as unknown as Operation;
       if (
         operation.request_hash !== hash ||
         operation.action !== action ||
+        (writeTrust === 'external_untrusted' && operation.write_trust === 'agent_inferred') ||
         (action !== 'create' && operation.target_page_id !== page)
       )
         throw new OperationConflictError('operation_id already belongs to a different request.');
@@ -654,19 +703,20 @@ export class SqliteStore {
         normalizeId(id),
       ).changes;
       if (changed !== 1) throw new Error('Only a pending operation can be settled.');
-    };
-    if (
-      state === 'completed' &&
-      targetPageId &&
-      result &&
-      typeof result === 'object' &&
-      'capture_tier' in result &&
-      result.capture_tier === 'episodic'
-    ) {
-      transaction(this.db, () => {
-        settle();
+      if (state !== 'completed') return;
+      this.trust.settleExternal(normalizeId(id));
+      if (
+        targetPageId &&
+        result &&
+        typeof result === 'object' &&
+        'capture_tier' in result &&
+        result.capture_tier === 'episodic'
+      ) {
         this.memory.captureDefaults(normalizeId(targetPageId));
-      });
-    } else settle();
+      }
+    };
+    // Local asset ingestion already owns the transaction for both its blob reference and receipt.
+    if (this.db.isTransaction) settle();
+    else transaction(this.db, settle);
   }
 }

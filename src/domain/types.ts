@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ActorKind } from '../security/memory-trust.js';
 
 export const KINDS = ['note', 'fact', 'inference', 'resource', 'media'] as const;
 export const MODALITIES = ['image', 'audio', 'video', 'pdf', 'file'] as const;
@@ -79,6 +80,8 @@ export interface MediaAsset {
   processing_status: 'pending_mirror' | 'mirrored' | 'pending_ai' | 'indexed' | 'failed';
 }
 export interface PageSnapshot {
+  /** Server actor metadata; never reconstructed from user-controlled Notion properties. */
+  authorship?: { creator?: ActorKind; editor?: ActorKind; verifiedEdition?: boolean };
   /** Fingerprint of the listing before paginated relation properties are expanded. */
   listing_properties_hash?: string;
   source: Source;
@@ -169,6 +172,9 @@ export function canonicalHash(value: unknown): string {
   if (json === undefined) throw new TypeError('Expected a JSON value');
   return createHash('sha256').update(json, 'utf8').digest('hex');
 }
+
+/** Safe, caller-correctable errors in a memory request. */
+export class MemoryInputError extends Error {}
 
 /** No remote change was applied. */
 export class DefinitiveWriteError extends Error {}

@@ -22,6 +22,7 @@ import {
 } from './block-mapper.js';
 
 import { readPageTree } from './page-tree.js';
+import { actorId, actorKind, type ActorKind } from '../security/memory-trust.js';
 import { hasPageProperties } from './memory-properties.js';
 import { astFromBlocks, type AstBlock } from './ast.js';
 import { parseMarkdown } from './markdown-codec.js';
@@ -171,6 +172,7 @@ export class NotionApiClient {
   private readonly limiter: RateLimiter;
   private readonly sources: Set<string>;
   private readonly schemas = new Map<string, { properties: PropertySchema; hash: string }>();
+  private readonly actorTypes = new Map<string, ActorKind>();
 
   constructor(private options: ClientOptions) {
     this.dataSourceId = normalizeId(options.dataSourceId);
@@ -510,6 +512,28 @@ export class NotionApiClient {
     return full;
   }
 
+  private async resolveActor(reference: unknown): Promise<ActorKind | undefined> {
+    const id = actorId(reference);
+    if (!id) return;
+    const known = actorKind(reference) ?? this.actorTypes.get(id);
+    if (known) return known;
+    let user: Json;
+    try {
+      user = await this.request('users/' + id);
+    } catch (error) {
+      // User-info capability is optional. A denied user lookup does not make the page inaccessible.
+      if (error instanceof HttpError && [401, 403, 404].includes(error.status)) return;
+      throw error;
+    }
+    if (actorId(user) !== id) return;
+    const kind = actorKind(user);
+    if (kind) {
+      if (this.actorTypes.size >= 512) this.actorTypes.delete(this.actorTypes.keys().next().value!);
+      this.actorTypes.set(id, kind);
+    }
+    return kind;
+  }
+
   async getPage(
     pageId: string,
     options: { previous?: PageSnapshot; sourceId?: string } = {},
@@ -539,8 +563,44 @@ export class NotionApiClient {
     const { blocks, media } = archived
       ? { blocks: [], media: [] }
       : await readPageTree(id, listingHash, (parent) => this.listChildren(parent), previous);
+    const creatorId = actorId(page.created_by);
+    const editorId = actorId(page.last_edited_by);
+    const sameActor = creatorId !== undefined && creatorId === editorId;
+    let creator: ActorKind | undefined;
+    let editor: ActorKind | undefined;
+    if (!archived) {
+      if (sameActor) {
+        creator = actorKind(page.created_by) ?? (await this.resolveActor(page.last_edited_by));
+        editor = actorKind(page.last_edited_by) ?? creator;
+        if (creator !== editor)
+          throw new Error('Notion returned conflicting types for the same actor');
+      } else {
+        creator = await this.resolveActor(page.created_by);
+        editor = await this.resolveActor(page.last_edited_by);
+      }
+    }
+    if (editor === 'person') {
+      // The block tree spans multiple HTTP requests. Authenticate its edition after the last read.
+      const confirmed = await this.pageMetadata(id, owner);
+      if (
+        owner !== confirmed.owner ||
+        inTrash(confirmed.page) ||
+        page.last_edited_time !== confirmed.page.last_edited_time ||
+        actorId(confirmed.page.last_edited_by) !== editorId ||
+        actorKind(confirmed.page.last_edited_by) === 'bot' ||
+        actorId(confirmed.page.created_by) !== creatorId ||
+        propertiesHash(object(confirmed.page.properties)) !== propertiesHash(rawProperties)
+      )
+        throw new Error(
+          'Notion page edition changed while verifying its human editor; retry this read',
+        );
+    }
     return {
       ...mapPage(page, owner, schema, blocks, media, new Date(this.now()).toISOString()),
+      authorship: {
+        ...(creator ? { creator } : {}),
+        ...(editor ? { editor, verifiedEdition: editor === 'person' } : {}),
+      },
       listing_properties_hash: listingHash,
     };
   }
@@ -621,6 +681,7 @@ export class NotionApiClient {
     parentId: string,
     media: { modality: Modality; url: string; caption?: string; filename?: string },
     afterBlockId?: string,
+    beforeSend?: () => void,
   ): Promise<string> {
     if (!URL.canParse(media.url)) throw new DefinitiveWriteError('Invalid external media URL');
     const url = new URL(media.url);
@@ -636,6 +697,7 @@ export class NotionApiClient {
       parentId,
       [node],
       afterBlockId ? { after: afterBlockId } : 'end',
+      beforeSend,
     );
     return ids[0]!;
   }
@@ -644,12 +706,13 @@ export class NotionApiClient {
     parentId: string,
     markdown: string,
     position: InsertPosition = 'end',
+    beforeSend?: () => void,
   ): Promise<ReconcileStats> {
     const nodes = this.content({ markdown });
     if (!nodes.length)
       throw new DefinitiveWriteError('The section append needs at least one block');
     const trees = prepareInsertion(nodes, true);
-    await this.appendPrepared(parentId, trees, position);
+    await this.appendPrepared(parentId, trees, position, beforeSend);
     return insertionStats(trees);
   }
 

@@ -27,6 +27,23 @@ test('quick capture marks new episodes in a plain Notion schema and replays pre-
   // Before v7 both entry points used this same create payload and receipt.
   const old = await app.call('kb_create_page', original);
   assert.equal(Object.hasOwn(old, 'capture_tier'), false);
+  // Reusing an explicit v8 agent write as a capture changes its provenance.
+  const collision = await post(app.base, '/api/v1/capture', original, auth);
+  assert.equal(collision.status, 409, collision.raw);
+  // A migrated pre-cognitive create receipt has no persisted write provenance.
+  const ledger = new DatabaseSync(f.cache);
+  try {
+    ledger
+      .prepare(
+        'UPDATE write_operations SET write_trust=NULL,observed_content_hash=NULL,observed_edited_time=NULL WHERE operation_id=?',
+      )
+      .run(original.operation_id);
+    ledger
+      .prepare("UPDATE sources SET trust_tier='external_untrusted' WHERE page_id=?")
+      .run(old.page_id);
+  } finally {
+    ledger.close();
+  }
   const retry = await post(app.base, '/api/v1/capture', original, auth);
   assert.equal(retry.status, 200, retry.raw);
   assert.deepEqual(JSON.parse(retry.raw), old);
@@ -287,7 +304,7 @@ test('embedding MCP indexes only changed chunks after reopen and lexical lookup 
   assert.deepEqual(degraded[0].retrieval.degraded_stages, ['embedding']);
   const db = new DatabaseSync(f.cache, { readOnly: true });
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.ok(
       db

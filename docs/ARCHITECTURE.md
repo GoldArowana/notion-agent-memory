@@ -73,8 +73,10 @@ For a reproducible scan benchmark, run `npm run build` followed by `npm run benc
 | `memory_remember`               | Create, merge or supersede an observation with a replayable operation UUID.               |
 | `memory_supersede`              | Replace an outdated belief and preserve its validity interval and evidence.               |
 | `memory_consolidate`            | Preview or commit semantic or procedural memories derived from episodes.                  |
+| `memory_expand`                 | Inspect full passages and optional native image or video-frame content from the vault.    |
+| `memory_arm_trigger`            | Save a visible Notion reminder with a local semantic or time condition and firing limit.  |
 
-The default catalog exposes 14 tools. Enabling writes adds `kb_create_page`, `kb_update_page`, `kb_append_blocks`, `kb_ingest_media`, `kb_archive_page`, `memory_remember` and `memory_supersede`, for 21 tools total. A consolidation preview is available in both modes. Committing it requires writes. Indexing, local access counters and media extraction can run with remote writes disabled. The governance tool surfaces evidence for review. [Memory workflow](MEMORY.md)
+The default catalog exposes 15 tools. Enabling writes adds `kb_create_page`, `kb_update_page`, `kb_append_blocks`, `kb_ingest_media`, `kb_archive_page`, `memory_remember`, `memory_supersede` and `memory_arm_trigger`, for 23 tools total. A consolidation preview is available in both modes. Committing it requires writes. Indexing, access reinforcement, delivery counters for previously armed reminders, and media extraction can run with remote writes disabled. [Memory workflow](MEMORY.md)
 
 ## HTTP surface
 
@@ -90,21 +92,26 @@ The default catalog exposes 14 tools. Enabling writes adds `kb_create_page`, `kb
 
 Run `KB_TRANSPORT=http` for a shared server, or leave the default `stdio` for a client-managed process. One bearer token grants its holder access to the tools exposed by that daemon across its active registry. Keep it in the calling client's secret store. The Notion guide covers deployment and subscription verification. [Deployment and capture](NOTION.md) · [Streamable HTTP protocol](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
-## SQLite schema 7
+## SQLite schema 8
 
-| Tables                                                                                                 | What they preserve                                                                                               |
-| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `data_sources`, `sources`, `blocks`                                                                    | Registered data sources, page snapshots, native blocks and version guards.                                       |
-| `knowledge_edges`                                                                                      | Typed references with direction and citing locations.                                                            |
-| `sync_state`, `sync_jobs`, `sync_webhook_events`, `write_operations`                                   | Checkpoints, active vector profile, job leases and retries, delivered event IDs and write receipts.              |
-| `media_assets`, `asset_blobs`, `asset_publish_leases`, `local_asset_ingests`                           | Page-to-media bindings, content-addressed objects and publication/ingest state.                                  |
-| `blob_ai_extractions`, `blob_ai_leases`, `blob_ai_dispatches`, `companion_leases`, `companion_appends` | Reusable media extraction revisions, provider coordination and companion-write reconciliation.                   |
-| `content_chunks`, `search_chunks`, `chunks_fts`                                                        | Searchable passages with exact source locations, tokenized projections, and the FTS5 virtual table.              |
-| `chunk_embeddings`                                                                                     | Little-endian normalized Float32 vectors, keyed by chunk ID and checked against content hash and active profile. |
-| `memory_operations`                                                                                    | Reconciliation decisions and resumable memory writes.                                                            |
-| `memory_reflections`, `memory_reflection_evidence`, `memory_reflection_scans`                          | Reflection receipts, cited episode evidence, and checkpoints for scheduled scans.                                |
+| Tables                                                                                                 | What they preserve                                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `data_sources`, `sources`, `blocks`                                                                    | Registered data sources, page snapshots, native blocks and version guards.                                                                                 |
+| `knowledge_edges`                                                                                      | Typed references with direction and citing locations.                                                                                                      |
+| `sync_state`, `sync_jobs`, `sync_webhook_events`, `write_operations`                                   | Checkpoints, active vector profile, job leases and retries, delivered event IDs and write receipts.                                                        |
+| `media_assets`, `asset_blobs`, `asset_publish_leases`, `local_asset_ingests`                           | Page-to-media bindings, content-addressed objects and publication/ingest state.                                                                            |
+| `blob_ai_extractions`, `blob_ai_leases`, `blob_ai_dispatches`, `companion_leases`, `companion_appends` | Reusable media extraction revisions, provider coordination and companion-write reconciliation.                                                             |
+| `content_chunks`, `search_chunks`, `chunks_fts`                                                        | Searchable passages with exact source locations, tokenized projections, and the FTS5 virtual table.                                                        |
+| `chunk_embeddings`                                                                                     | Little-endian normalized Float32 vectors, keyed by chunk ID and checked against content hash and active profile.                                           |
+| `memory_operations`                                                                                    | Reconciliation decisions and resumable memory writes.                                                                                                      |
+| `memory_reflections`, `memory_reflection_evidence`, `memory_reflection_scans`                          | Reflection receipts, cited episode evidence, and checkpoints for scheduled scans.                                                                          |
+| `prospective_arming`, `prospective_control_pages`, `prospective_memories`, `prospective_fts`           | In-flight arming receipts, visible Notion control and anchor IDs, scope, condition text and vector profile, delivery limits and a lexical candidate index. |
 
 Schema 7 adds tier, epistemic status, importance, confidence, event time, validity start and end, successor ID, access count and last recall time to `sources`. `knowledge_edges` can represent `supersedes`, `contradicts`, `derived_from_episode` and `reinforces` alongside native relations and mentions. A `supersedes` edge points from the replacement to its predecessor. A `derived_from_episode` edge points from a distilled memory to its source episode. A recall increments local counters on the matching pages.
+
+Schema 8 persists deterministic L0 abstracts and L1 overviews on both `sources` and `content_chunks`. L2 reads the stored native blocks or original passage. A changed passage refreshes its own projections and its page overview. Source trust and locally observed content editions are stored independently of page text. The upgrade uses provenance evidence from existing receipts and gives unresolved authorship a conservative default until a later sync can establish it.
+
+Memory recall seeds personalized PageRank with ranked hits. It reads a bounded three-hop neighborhood from the current SQLite snapshot and propagates probability across weighted native and memory edges for twelve iterations at damping 0.85. Scope, time and source eligibility apply during traversal. The graph includes at most 256 nodes and 2,048 arcs per query. From a source checkout, run `npm run bench:ppr` to measure indexed graph construction and propagation on the included synthetic corpus.
 
 SQLite manages the FTS shadow tables. Caches upgraded with duplicate legacy media bindings may also contain `media_v3_extra_bindings` for migration audit. A foreign key cascades chunk deletion to its vector, and a content hash change invalidates the prior vector. Start V2 with a dedicated database. Back up an existing V2 cache with the SQLite backup API or after shutting down its clients and worker before an upgrade.
 

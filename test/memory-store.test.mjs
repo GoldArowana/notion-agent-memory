@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { SqliteStore } from '../dist/storage/sqlite-store.js';
-import { restoreV6Schema } from './memory-migration-fixture.mjs';
+import { restoreV6Schema, restoreV7Schema } from './memory-migration-fixture.mjs';
 
 const id = (n) => '7a000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const one = '2022-01-01T00:00:00.000Z',
@@ -13,6 +13,7 @@ const one = '2022-01-01T00:00:00.000Z',
   three = '2022-03-01T00:00:00.000Z';
 function page(n, fields = {}) {
   return {
+    authorship: { creator: 'person', editor: 'person', verifiedEdition: true },
     source: {
       page_id: id(n),
       data_source_id: id(50),
@@ -33,6 +34,115 @@ function page(n, fields = {}) {
     media_assets: [],
   };
 }
+
+test('v7 upgrades keep historical receipts, pending work, page visibility, vector bytes and FTS identities through two reopens', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kb-v8-migration-'));
+  let db;
+  t.after(() => {
+    db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const file = join(dir, 'cache.sqlite');
+  {
+    const store = new SqliteStore(file);
+    try {
+      store.bind(id(50), [id(51)]);
+      store.upsertPage(page(1));
+      store.upsertPage(page(2, { data_source_id: id(51), scope: 'private' }));
+      store.memory.reinforce([{ page_id: id(1), scope: 'lab', count: 4, at: three }]);
+      const receipt = store.memoryOperations.reserve(
+        id(81),
+        'remember',
+        id(50),
+        'ADD',
+        null,
+        { scope: 'lab' },
+        () => {},
+      );
+      store.claimOperation(receipt.create_id, 'page', 'create', null);
+      store.settleOperation(receipt.create_id, 'completed', { page_id: id(1) }, id(1));
+      store.memoryOperations.finish(id(81), () => ({
+        receipt: { operation_id: id(81), action: 'ADD', page_id: id(1) },
+        scope: 'lab',
+        pageSource: id(50),
+      }));
+      store.memoryOperations.reserve(
+        id(82),
+        'unfinished',
+        id(50),
+        'MERGE_UPDATE',
+        id(1),
+        { scope: 'lab' },
+        () => {},
+      );
+      store.claimOperation(id(83), 'network-uncertain', 'update', id(2));
+      store.vectors.activate('fixture', 2, 'local');
+      for (const pageId of [id(1), id(2)]) {
+        const chunks = store.vectors.pending(pageId, 'fixture', 2);
+        assert.equal(
+          store.vectors.save(
+            'fixture',
+            chunks,
+            chunks.map(() => [3, 4]),
+            2,
+          ),
+          1,
+        );
+      }
+    } finally {
+      store.close();
+    }
+  }
+  db = new DatabaseSync(file);
+  restoreV7Schema(db);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
+  // Freeze the v7 column set before upgrading. Compare native values (including
+  // vector BLOBs) and rowids while allowing v8 to add its own tables and fields.
+  const reads = db
+    .prepare(
+      "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
+    )
+    .all()
+    .map(({ name }) => {
+      const columns = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(name);
+      return [
+        name,
+        db.prepare(
+          'SELECT rowid,' +
+            columns.map((c) => c.name).join(',') +
+            ' FROM ' +
+            name +
+            ' ORDER BY rowid',
+        ),
+      ];
+    });
+  const snapshot = () => ({
+    tables: Object.fromEntries(reads.map(([name, read]) => [name, read.all()])),
+    hits: db
+      .prepare("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'source' ORDER BY rowid")
+      .all(),
+  });
+  const v7 = snapshot();
+  assert.equal(v7.hits.length, 2);
+  for (let i = 0; i < 2; i++) {
+    const store = new SqliteStore(file);
+    try {
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.deepEqual(snapshot(), v7);
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+      assert.deepEqual(
+        store.memory.list({ scope: 'lab' }).map((m) => [m.page_id, m.access_count]),
+        [[id(1), 4]],
+      );
+      assert.equal(store.memoryOperations.read(id(82), 'unfinished', id(50)).state, 'pending');
+      const summaries = db.prepare('SELECT l0_abstract,l1_overview FROM content_chunks').all();
+      assert.ok(summaries.every((x) => x.l0_abstract && x.l1_overview));
+      assert.equal(db.prepare('SELECT count(*) AS n FROM prospective_memories').get().n, 0);
+    } finally {
+      store.close();
+    }
+  }
+});
 
 test('v6 migration maps native properties and preserves prior page, graph and receipt identities on reopen', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'kb-v7-schema-'));
@@ -72,7 +182,7 @@ test('v6 migration maps native properties and preserves prior page, graph and re
         legacy.last_accessed_at,
         legacy.access_count,
       ],
-      ['core', 'fact', 0, 0.8, '2019-01-09T00:00:00.000Z', '2019-01-09T00:00:00.000Z', null, 0],
+      ['semantic', 'fact', 0, 0.8, '2019-01-09T00:00:00.000Z', '2019-01-09T00:00:00.000Z', null, 0],
     );
     const other = store.memory.get(id(2));
     assert.deepEqual(
@@ -81,7 +191,7 @@ test('v6 migration maps native properties and preserves prior page, graph and re
     );
     assert.equal(store.claimOperation(id(88), 'hash', 'create', null).operation.state, 'completed');
     assert.deepEqual(identity(), edge);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     store.close();
   }

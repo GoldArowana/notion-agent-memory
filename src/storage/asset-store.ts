@@ -158,7 +158,7 @@ export class AssetStore {
   saveLocal(input: LocalInput, onSaved?: () => void): LocalAsset {
     const id = normalizeId(input.asset_id),
       pageId = normalizeId(input.page_id);
-    return transaction(this.db, () => {
+    const save = () => {
       if (!this.stmt(`SELECT 1 FROM (${visiblePage}) WHERE page_id=?`).get(pageId))
         throw new Error('Local asset page is not active');
       this.stmt(
@@ -176,7 +176,8 @@ export class AssetStore {
       );
       onSaved?.();
       return this.getLocal(id)!;
-    });
+    };
+    return this.db.isTransaction ? save() : transaction(this.db, save);
   }
 
   getBlob(sha: string): AssetBlob | null {

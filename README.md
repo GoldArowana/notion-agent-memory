@@ -50,9 +50,9 @@ To keep media after a Notion download URL expires, call `kb_mirror_assets` after
 
 ## Give an agent memory
 
-After `kb_sync`, call `memory_bootstrap` with `{"scope":"project-a","max_tokens":1000}` to prepare a brief for a new session. Call `memory_recall` with `{"query":"database decision","scope":"project-a"}` for a ranked answer with citations. Existing pages gain memory defaults when the cache upgrades.
+After `kb_sync`, call `memory_bootstrap` with `{"scope":"project-a","max_tokens":1000}` to prepare a brief for a new session. Call `memory_recall` with `{"query":"database decision","scope":"project-a"}` for cited overviews. Use `detail_level: "auto_budget"` with `max_tokens` to fit a model context, or pass selected page or chunk IDs to `memory_expand` for full text and optional images. Related pages can surface through the Notion graph even when their wording differs from the query.
 
-Use `memory_remember` to save an observation and `memory_supersede` when a belief changes. To inspect lessons drawn from past episodes, call `memory_consolidate` in preview mode. [Memory inputs, history, scoring and examples](docs/MEMORY.md)
+Use `memory_remember` to save an observation and `memory_supersede` when a belief changes. To inspect lessons drawn from past episodes, call `memory_consolidate` in preview mode. Use `memory_arm_trigger` for a future reminder, then supply `context_query` during bootstrap or recall to check for due or relevant alerts. [Memory inputs, provenance and examples](docs/MEMORY.md)
 
 ## Search inside media
 

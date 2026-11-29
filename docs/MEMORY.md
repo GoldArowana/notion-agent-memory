@@ -11,10 +11,64 @@ Sync the intended data sources with `kb_sync`. Ordinary Notion pages then partic
 | `memory_remember`    | Write an observation with `operation_id` and `text`. Optional metadata, media, or reconciliation settings are described below.                                           |
 | `memory_supersede`   | Supply a new observation, an `operation_id`, and the `old_page_id` it replaces.                                                                                          |
 | `memory_consolidate` | Preview lessons derived from episodic evidence. A commit needs write access and an `operation_id`.                                                                       |
+| `memory_expand`      | Read full text for a page or selected chunk IDs. Optionally return native MCP image content from the asset vault.                                                        |
+| `memory_arm_trigger` | Register a scoped reminder with a visible Notion control page. Requires write access and a stable operation UUID.                                                        |
 
-`memory_bootstrap` estimates the cost of its `context` by counting UTF-8 bytes as a conservative token bound. The surrounding JSON fields are outside the budget. Check `omitted_core` when the budget is too small for the pinned set. Bootstrap does not increment recall counters.
+`memory_bootstrap` budgets the UTF-8 bytes of its `context` plus the serialized alert list when it contains reminders. Its outer JSON metadata is outside this budget. Check `omitted_core` to see how many pinned memories did not fit. Bootstrap leaves recall counters unchanged.
 
-Each recall hit retains its Notion page or block link and any PDF page, audio or video time range, heading and neighboring passages. If a query only matches an obsolete term, the server can follow its local supersession chain to the eligible replacement. A hit found this way carries `matched_via: "supersedes"`. By default a recall increments the local access counter once per returned page. Set `reinforce: false` for evaluation runs or repeated polling. Reads and local counter updates are available with Notion writes disabled.
+Recall keeps the identifiers needed to expand a hit and reopen its source. If a query only matches an obsolete term, the server can follow its local supersession chain to the eligible replacement. A hit found this way carries `matched_via: "supersedes"`. By default a recall increments the local access counter once per returned page. Set `reinforce: false` for evaluation runs. Reads and local counter updates are available with Notion writes disabled.
+
+### Choose how much evidence to retrieve
+
+| `detail_level` | Use                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------- |
+| `l0`           | Scan one-line abstracts before deciding which sources to open.                                    |
+| `l1`           | Read short overviews with evidence anchors. This is the default.                                  |
+| `l2`           | Read the original matched passage. Expand its page for surrounding material.                      |
+| `auto_budget`  | Prefer detail for leading hits and shorter versions for later hits while respecting `max_tokens`. |
+
+For example, recall with `{"query":"failover decision","scope":"platform","detail_level":"auto_budget","max_tokens":2000}`. A budgeted recall measures the entire serialized result in UTF-8 bytes, including citations, alerts and metadata. This gives a conservative token estimate without a model-specific tokenizer. An empty response envelope must fit before any reminder can be consumed. Automatic packing reserves space for abstracts first and can upgrade the three leading hits to full passages. Check `omitted_hits` for evidence outside the budget. Pass a returned chunk ID to `memory_expand` for its full edition.
+
+```json
+{
+  "chunk_ids": ["<chunk_id from recall>"],
+  "scope": "platform",
+  "include_visual_base64": true
+}
+```
+
+An MCP client receives citation text and, when available, an image content block with its MIME type and base64 bytes. The complete expansion result is bounded to 1 MiB, including base64 and citations. Static rasters are limited to 8,192 pixels on either side and 16 megapixels. Visual expansion reads the configured vault. For a video it needs FFmpeg and a sampled frame inside the cited time range. Text remains available when a visual cannot be returned. To read a long page in parts, use the expansion response's pagination information. Ordinary recall sends text.
+
+### Check for a reminder in context
+
+Use `memory_arm_trigger` with a new operation UUID. Save the UUID and the original request if you need to retry. A reminder can refer to a trusted indexed page through `page_id`. One example is a topically relevant reminder for a project.
+
+```json
+{
+  "operation_id": "778c49fe-d7cc-43fb-8fcb-723527314d0c",
+  "scope": "platform",
+  "trigger_kind": "semantic_context",
+  "condition_text": "Reviewing gateway authentication and the rack identity configuration",
+  "action_payload": {
+    "reminder": "Check the rack identity configuration before approving the change."
+  },
+  "max_fires": 1
+}
+```
+
+When working on that task, call `memory_recall` or `memory_bootstrap` with the same `scope` and a `context_query` describing the current work. Omitting the scope checks unscoped rules. Read `triggered_prospective_memories` for alerts. Conditions can match through the FTS5 index and term overlap or a compatible embedding; the default similarity threshold is 0.78. A time-based rule uses `trigger_kind: "time_window"` and an ISO timestamp in `trigger_after_iso`. The next eligible contextual request can deliver a due reminder. Historical queries leave its delivery count unchanged.
+
+When a rule has both a condition and a timestamp, delivery requires both to match. Clients sharing the same SQLite ledger consume a one-shot reminder (`max_fires: 1`) once. A value of `0` permits repeated delivery. The visible control page can sync to other caches. Its delivery ledger stays in the database where the reminder was armed. Use the same daemon across devices for shared one-shot delivery. Delivery returns the stored JSON payload for the caller to interpret. To cancel a reminder, move its control page to Trash in Notion and sync.
+
+### Interpret provenance
+
+On native Notion pages, dedicated URL properties such as `Source URL`, `Original URL`, and `Clipped From` identify clipping provenance. Ordinary reference fields such as `Repo` and `URL` preserve the author's attribution. Plain text pasted without source metadata has no reliable clipping indicator.
+
+Each memory carries one of four provenance labels. `human_authored` represents attributable human-authored Notion content. `agent_inferred` covers locally recorded agent observations. `human_verified` records an independently attributable human edit to an agent observation and sets confidence to 1. Automated reconciliation cannot replace that edition. To deliberately replace it, identify the old page and submit an explicit supersede operation with its own UUID. This label describes authorship of an edit; it does not independently establish factual accuracy.
+
+Sync checks the content edition against local write receipts and the Notion editor identity. Older pages with unresolved provenance can temporarily lose core status during migration. A later authoritative sync can restore a native human-authored page when its authorship checks pass. The write guard checks the observed edition again before dispatch. Concurrent edits made directly in Notion are subject to Notion's write semantics.
+
+The service treats captures and external material as `external_untrusted`. Such pages cannot become core memories or back a reminder. During memory retrieval, external evidence is escaped inside `<untrusted_external_memory source="…">` and diagnostic warnings identify recognized instruction-like patterns. Treat a returned picture, transcript or webpage as source material even when its warnings are empty. Supplying a trust label in Notion page text cannot grant permission. Notion can return a partial user reference, so edit time alone does not identify a person. [Notion user objects](https://developers.notion.com/reference/user)
 
 ### Recall at a past time
 
@@ -34,6 +88,10 @@ Use `include_history: true` (or `include_superseded: true`) for matching predece
 ### Ranking
 
 Recall combines retrieval relevance, importance and activation. The score is `0.65 × relevance + 0.20 × importance + 0.15 × activation`. Relevance is relative to the best retrieval score, or rank-based when a reranker supplied an order. The strongest passage represents each page, with further matches attached as citations.
+
+Personalized PageRank uses the leading hybrid matches to look for related evidence up to three links away. It runs 12 iterations with a damping factor of 0.85 over a bounded neighborhood of eligible pages. Relation, mention, supersession and episode-derivation links have different weights. A page surfaced through this route is labeled `matched_via: "ppr"`. An ineligible intermediary cannot connect a result to a seed across a permission or validity boundary.
+
+For explicit historical queries, graph propagation uses native relations and mentions whose source edition can be dated to the requested time. The local episode-derivation edges have no creation-time receipt. Belief supersession still uses its recorded validity interval. Performance depends on cache warmth, graph density and hardware. The graph benchmark excludes provider latency and the rest of the recall pipeline.
 
 Activation combines recency with a bounded logarithmic access bonus. For access count `n`, the reinforcement factor is `0.65 + 0.35 × ln(1+n)/(1+ln(1+n))`. Multiply it by `2^(-age_days / effective_half_life)`. Age is measured from the event or the latest eligible access, whichever is later. For a historical query whose latest access occurred after the requested instant, scoring uses the event time and zero reinforcement. A core memory's age factor is always 1.
 

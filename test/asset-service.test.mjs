@@ -140,6 +140,31 @@ test('local-only ingest returns a scoped durable asset; replacing bytes at the s
   await assert.rejects(service.ingestMedia({ ...input, operation_id: a.operation_id }), /active/);
 });
 
+test('a local registration failure rolls back the associated trust change and retries on the same operation', async (t) => {
+  const { service, id, page, store } = workspace(t);
+  page.authorship = { creator: 'person', editor: 'person', verifiedEdition: true };
+  await service.getPage(id);
+  const before = store.memory.get(id).trust_tier;
+  assert.equal(before, 'human_authored');
+  const input = {
+    operation_id: randomUUID(),
+    page_id: id,
+    local_path: '/allowed/image.png',
+    modality: 'image',
+  };
+  const settle = store.settleOperation.bind(store);
+  store.settleOperation = () => {
+    throw new Error('simulated failed receipt');
+  };
+  await assert.rejects(service.ingestMedia(input), /simulated failed receipt/);
+  assert.equal(store.memory.get(id).trust_tier, before);
+  assert.equal(store.assets.getLocal(input.operation_id), null);
+  store.settleOperation = settle;
+  const imported = await service.ingestMedia(input);
+  assert.equal(imported.asset_id, input.operation_id);
+  assert.equal(store.memory.get(id).trust_tier, 'external_untrusted');
+});
+
 test('stable external query URLs can attach and search captions; signed URLs remain local', async (t) => {
   const { service, id, state } = workspace(t);
   const external = {

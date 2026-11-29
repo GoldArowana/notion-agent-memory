@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/clean.mjs && tsc && node scripts/build-vector-kernel.mjs",
     "bench:vector": "node scripts/bench-vector.mjs",
+    "bench:ppr": "node scripts/bench-ppr.mjs",
     "test": "npm run build && node --test --test-timeout=30000 \"test/**/*.test.mjs\"",
     "start": "node dist/index.js",
     "check": "npm run typecheck && npm run format:check && npm test",

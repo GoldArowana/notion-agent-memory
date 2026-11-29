@@ -119,7 +119,13 @@ export async function ingestMedia(
   digest[6] = (digest[6]! & 15) | 0x80;
   digest[8] = (digest[8]! & 63) | 0x80;
   const op = normalizeId(operation_id ?? digest.toString('hex'));
-  const { fresh, operation } = store.claimOperation(op, requestHash, 'update', pageId);
+  const { fresh, operation } = store.claimOperation(
+    op,
+    requestHash,
+    'update',
+    pageId,
+    'external_untrusted',
+  );
   if (!fresh) {
     const result = replayResult<IngestResult>(operation);
     const owner = store.pageFingerprint(pageId);
@@ -163,22 +169,23 @@ export async function ingestMedia(
       deduplicated: stored.deduplicated,
     };
     if (!publicUrl) {
-      if (!store.commitSyncRead(pageId, revision, page).applied)
-        throw new Error('The target page changed during media ingest. Retry the operation.');
       result.message =
         'Stored in the vault. A public CDN asset URL or stable public HTTPS source is required to attach a Notion block.';
-      store.assets.saveLocal(
-        {
-          asset_id: op,
-          page_id: pageId,
-          blob,
-          persistent_uri: persistentUri,
-          filename,
-          caption: result.caption,
-          modality: input.modality,
-        },
-        () => store.settleOperation(op, 'completed', result, pageId),
-      );
+      const persist = () =>
+        store.assets.saveLocal(
+          {
+            asset_id: op,
+            page_id: pageId,
+            blob,
+            persistent_uri: persistentUri,
+            filename,
+            caption: result.caption,
+            modality: input.modality,
+          },
+          () => store.settleOperation(op, 'completed', result, pageId),
+        );
+      if (!store.commitSyncRead(pageId, revision, page, undefined, op, persist).applied)
+        throw new Error('The target page changed during media ingest. Retry the operation.');
       return result;
     }
 
@@ -199,14 +206,20 @@ export async function ingestMedia(
       // The previous caller's version precondition applied before append. Refresh
       // directly using the guarded page reader, without reapplying that old version.
       const latest = await readAfterAppend(freshRevision);
-      result.cache_refreshed = store.commitSyncRead(pageId, freshRevision, latest, {
-        block_id: id,
-        blob,
-        persistent_uri: persistentUri,
-        filename,
-        original_url: publicUrl,
-        modality: input.modality,
-      }).applied;
+      result.cache_refreshed = store.commitSyncRead(
+        pageId,
+        freshRevision,
+        latest,
+        {
+          block_id: id,
+          blob,
+          persistent_uri: persistentUri,
+          filename,
+          original_url: publicUrl,
+          modality: input.modality,
+        },
+        op,
+      ).applied;
     } catch {
       result.cache_refreshed = false;
     }
