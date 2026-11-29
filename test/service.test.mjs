@@ -239,10 +239,16 @@ test('page view emits readable Markdown tables and a nested outline in document 
       last_edited_time: date,
     };
   }
-  const head = block('table', null, 0, { has_column_header: true }, '[table]');
-  const body = block('table', null, 1, { has_column_header: false }, '[table]');
+  const head = block('table', null, 0, { has_column_header: true, table_width: 2 }, '[table]');
+  const body = block('table', null, 1, { has_column_header: false, table_width: 2 }, '[table]');
   const row = (parent, pos, a, b) =>
-    block('table_row', parent, pos, { cells: [[a], [b]] }, `| ${a} | ${b} |`);
+    block(
+      'table_row',
+      parent,
+      pos,
+      { cells: [a, b].map((text) => [{ type: 'text', text: { content: text } }]) },
+      `| ${a} | ${b} |`,
+    );
   page.blocks = [
     body,
     row(head.block_id, 1, 'x', 'y'),
@@ -257,7 +263,7 @@ test('page view emits readable Markdown tables and a nested outline in document 
   );
   assert.equal(
     view.markdown,
-    '# Initial\n\n| A | B |\n| --- | --- |\n| x | y |\n\n| | |\n| --- | --- |\n| 一 | 二 |',
+    '# Initial\n\n| A | B |\n| --- | --- |\n| x | y |\n\n<!-- notion:attrs {"has_column_header":false} -->\n| | |\n| --- | --- |\n| 一 | 二 |',
   );
   assert.deepEqual(await service.getPage(id), view);
   assert.equal(calls.read, 1);
@@ -295,7 +301,11 @@ test('reading a page refreshes expired hosted media only and propagates refresh 
       block_type: 'image',
       plain_text: 'Diagram',
       markdown_fragment: '![Diagram](' + signed + ')',
-      rich_metadata: {},
+      rich_metadata: {
+        type: 'file',
+        file: { url: signed, expiry_time: '2000-01-01T00:00:00.000Z' },
+        caption: [{ type: 'text', text: { content: 'Diagram' } }],
+      },
       last_edited_time: date,
     },
   ];
@@ -326,8 +336,13 @@ test('reading a page refreshes expired hosted media only and propagates refresh 
   page.media_assets[0].original_url = next;
   page.media_assets[0].url_expires_at = '2099-01-01T00:00:00.000Z';
   page.blocks[0].markdown_fragment = '![Diagram](' + next + ')';
+  page.blocks[0].rich_metadata.file = {
+    url: next,
+    expiry_time: page.media_assets[0].url_expires_at,
+  };
   const [first, duplicate] = await Promise.all([service.getPage(id), service.getPage(id)]);
-  assert.match(first.markdown, /token=renewed/);
+  assert.ok(first.body_markdown.includes(blockId));
+  assert.equal(first.media_assets[0].original_url, next);
   assert.deepEqual(duplicate, first);
   assert.equal((await service.getPage(id)).media_assets[0].original_url, next);
   assert.equal(calls.read, 2);
@@ -345,4 +360,95 @@ test('a page edited while paginating is indexed again before the cursor advances
   assert.equal(synced.indexed, 1);
   assert.equal(synced.last_synced_edited_time, page.source.last_edited_time);
   assert.equal((await service.getPage(id)).source.title, 'Changed during traversal');
+});
+
+test('surgical append resolves heading boundaries and refuses foreign, hosted and read-only targets', async (t) => {
+  const { service, id, api, page } = fixture(t);
+  const node = (type, position, parent = null, meta = {}) => ({
+    block_id: randomUUID(),
+    page_id: id,
+    parent_block_id: parent,
+    position,
+    block_type: type,
+    plain_text: '',
+    markdown_fragment: '',
+    last_edited_time: date,
+    rich_metadata: meta,
+  });
+  const heading = node('heading_2', 0);
+  const next = node('heading_3', 1);
+  const nested = node('paragraph', 2);
+  const boundary = node('heading_1', 3);
+  const toggle = node('heading_2', 4, null, { is_toggleable: true });
+  const protectedMedia = node('video', 5);
+  const readonly = node('column', 6);
+  const descendant = node('paragraph', 0, readonly.block_id);
+  const mentionContainer = node('toggle', 7, null, {
+    rich_text: [{ type: 'mention', mention: { type: 'user', user: { id: randomUUID() } } }],
+  });
+  const underMention = node('paragraph', 0, mentionContainer.block_id);
+  page.blocks = [
+    heading,
+    next,
+    nested,
+    boundary,
+    toggle,
+    protectedMedia,
+    readonly,
+    descendant,
+    mentionContainer,
+    underMention,
+  ];
+  const writes = [];
+  api.appendSection = async (parent, markdown, position) => {
+    writes.push({ parent, markdown, position });
+    return { blocksInserted: 1, blocksDeleted: 0, blocksUnchanged: 0, blocksUpdated: 0 };
+  };
+  const append = (target_block_id) =>
+    service.appendBlocks({
+      page_id: id,
+      target_block_id,
+      operation_id: randomUUID(),
+      expected_content_hash: page.source.content_hash,
+      markdown: 'fragment',
+    });
+  const result = await append(heading.block_id);
+  assert.equal(result.blocksInserted, 1);
+  assert.deepEqual(writes[0], {
+    parent: id,
+    markdown: 'fragment',
+    position: { after: nested.block_id },
+  });
+  await append(toggle.block_id);
+  assert.deepEqual(writes[1], { parent: toggle.block_id, markdown: 'fragment', position: 'end' });
+  await assert.rejects(append(descendant.block_id), /read-only/);
+  await assert.rejects(append(mentionContainer.block_id), /read-only/);
+  await assert.rejects(append(underMention.block_id), /read-only/);
+  await assert.rejects(append(protectedMedia.block_id), /editable children/);
+  await assert.rejects(append(randomUUID()), /outside/);
+  assert.equal(writes.length, 2);
+});
+
+test('an unchanged remote body refreshes the local index from the guarded snapshot without a second fetch', async (t) => {
+  const { service, id, api, page, calls } = fixture(t);
+  api.updatePage = async (_id, _input, current) => {
+    assert.equal(current.source.page_id, id);
+    return {
+      id,
+      noChanges: true,
+      telemetry: { blocksInserted: 0, blocksDeleted: 0, blocksUpdated: 0, blocksUnchanged: 0 },
+    };
+  };
+  const input = {
+    page_id: id,
+    markdown: '',
+    operation_id: randomUUID(),
+    expected_content_hash: page.source.content_hash,
+  };
+  const saved = await service.updatePage(input);
+  assert.equal(saved.cache_refreshed, true);
+  assert.equal((await service.getPage(id)).source.page_id, id);
+  assert.equal(calls.read, 1);
+  assert.deepEqual(await service.updatePage(input), saved);
+  assert.equal(calls.read, 1);
 });

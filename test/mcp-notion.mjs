@@ -4,22 +4,42 @@ import { randomUUID } from 'node:crypto';
 const dataSource = process.env.NOTION_DATA_SOURCE_ID;
 const pageId = 'd999a645-e16a-4e52-86b6-b660715101d5';
 let page;
-let children = [];
+const children = new Map();
+const blocksById = new Map();
 
 function list(results) {
   return { object: 'list', results, has_more: false, next_cursor: null };
 }
 
-function addBlocks(blocks) {
-  children.push(
-    ...blocks.map((block) => ({
-      ...block,
+function addBlocks(parentId, inputs, position, after) {
+  const siblings = children.get(parentId) ?? [];
+  const created = inputs.map((input) => {
+    const block = {
+      ...input,
       object: 'block',
       id: randomUUID(),
       has_children: false,
       last_edited_time: page.last_edited_time,
-    })),
-  );
+    };
+    const nested = input[input.type]?.children ?? [];
+    block[input.type] = { ...input[input.type] };
+    delete block[input.type].children;
+    blocksById.set(block.id, block);
+    if (nested.length) addBlocks(block.id, nested);
+    return block;
+  });
+  const anchor = after ?? position?.after_block?.id;
+  let offset = siblings.length;
+  if (position?.type === 'start') offset = 0;
+  if (anchor) {
+    const at = siblings.findIndex((b) => b.id === anchor);
+    if (at < 0) throw Error('Invalid insertion anchor in HTTP fixture');
+    offset = at + 1;
+  }
+  siblings.splice(offset, 0, ...created);
+  children.set(parentId, siblings);
+  if (blocksById.has(parentId)) blocksById.get(parentId).has_children = siblings.length > 0;
+  return created;
 }
 
 globalThis.fetch = async (url, init) => {
@@ -49,7 +69,7 @@ globalThis.fetch = async (url, init) => {
       in_trash: false,
       url: 'https://www.notion.so/' + pageId.replaceAll('-', ''),
     };
-    addBlocks(body.children);
+    addBlocks(pageId, body.children ?? []);
     return Response.json(page);
   }
   if (page && path === 'pages/' + pageId) {
@@ -60,9 +80,28 @@ globalThis.fetch = async (url, init) => {
     }
     return Response.json(page);
   }
-  if (page && path === 'blocks/' + pageId + '/children') {
-    if (init.method === 'PATCH') addBlocks(body.children);
-    return Response.json(list(children));
+  const childPath = /^blocks\/([^/]+)\/children$/.exec(path);
+  if (page && childPath && (childPath[1] === pageId || blocksById.has(childPath[1]))) {
+    const id = childPath[1];
+    const result =
+      init.method === 'PATCH'
+        ? addBlocks(id, body.children, body.position, body.after)
+        : (children.get(id) ?? []);
+    return Response.json(list(result));
+  }
+  const blockId = /^blocks\/([^/]+)$/.exec(path)?.[1];
+  if (blockId && blocksById.has(blockId)) {
+    const original = blocksById.get(blockId);
+    if (init.method === 'PATCH' && body[original.type])
+      Object.assign(original[original.type], body[original.type]);
+    if (init.method === 'DELETE' || body.in_trash) {
+      for (const siblings of children.values()) {
+        const at = siblings.findIndex((b) => b.id === blockId);
+        if (at !== -1) siblings.splice(at, 1);
+      }
+      blocksById.delete(blockId);
+    }
+    return Response.json(original);
   }
   return new Response(null, { status: 404 });
 };

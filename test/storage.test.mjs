@@ -83,7 +83,7 @@ test('versioned WAL cache reopens across independent connections and rejects a n
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
   if (process.platform !== 'win32') {
     assert.equal(statSync(dirname(path)).mode & 0o077, 0);
     assert.equal(statSync(path).mode & 0o077, 0);

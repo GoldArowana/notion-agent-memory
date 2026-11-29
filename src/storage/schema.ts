@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { headingPaths, type IndexBlock } from '../notion/block-index.js';
 
-const migrations = [
+const migrations: (string | ((db: DatabaseSync) => void))[] = [
   `
   CREATE TABLE sources (
     page_id TEXT PRIMARY KEY, data_source_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -63,6 +64,19 @@ const migrations = [
       VALUES(new.rowid,new.page_id,new.block_id,new.title,new.tags,new.content);
   END;
   `,
+  (db) => {
+    // v1 stored the raw Notion payload directly. Nest it before adding derived fields
+    // so a future Notion block can freely use "heading_path" or "native" itself.
+    const rows = db.prepare(
+      'SELECT block_id,parent_block_id,position,block_type,plain_text FROM blocks WHERE page_id=?',
+    );
+    const update = db.prepare(`UPDATE blocks SET rich_metadata_json =
+      json_object('native',json(rich_metadata_json),'heading_path',json(?)) WHERE block_id=?`);
+    for (const page of db.prepare('SELECT page_id FROM sources').iterate()) {
+      const blocks = rows.all(page.page_id!) as unknown as IndexBlock[];
+      for (const [id, path] of headingPaths(blocks)) update.run(JSON.stringify(path), id);
+    }
+  },
 ];
 
 export function transaction<T>(
@@ -111,7 +125,9 @@ export function initialize(db: DatabaseSync): void {
     const version = cacheVersion(db);
     if (version === 0) db.exec('PRAGMA application_id=' + applicationId);
     for (let i = version; i < migrations.length; i++) {
-      db.exec(migrations[i]!);
+      const migrate = migrations[i]!;
+      if (typeof migrate === 'string') db.exec(migrate);
+      else migrate(db);
       db.exec('PRAGMA user_version=' + (i + 1));
     }
   });

@@ -98,7 +98,7 @@ test('modern stdio discovery exposes four tools in read-only mode and rejects a 
   assert.ok(blocked.error || blocked.result?.isError);
 });
 
-test('legacy stdio client negotiates and exercises all seven tools against native Notion payloads', async (t) => {
+test('legacy stdio client negotiates and exercises all eight tools against native Notion payloads', async (t) => {
   const { rpc, send } = await launch(t, true);
   const init = await rpc('initialize', {
     protocolVersion: '2025-11-25',
@@ -110,7 +110,13 @@ test('legacy stdio client negotiates and exercises all seven tools against nativ
   const { result } = await rpc('tools/list');
   assert.deepEqual(
     result.tools.map((entry) => entry.name).sort(),
-    [...readTools, 'kb_create_page', 'kb_update_page', 'kb_archive_page'].sort(),
+    [
+      ...readTools,
+      'kb_create_page',
+      'kb_update_page',
+      'kb_append_blocks',
+      'kb_archive_page',
+    ].sort(),
   );
   const call = async (name, args = {}) =>
     unpack(await rpc('tools/call', { name, arguments: args }));
@@ -152,10 +158,40 @@ test('legacy stdio client negotiates and exercises all seven tools against nativ
   const after = await call('kb_get_page', { page_id });
   assert.match(after.markdown, /> new finding/);
   assert.equal(after.media_assets.length, 1);
+  const [heading] = await call('kb_search', { query: 'Observations' });
+  assert.equal(heading.block_type, 'heading_2');
+  assert.equal(heading.last_edited_time, after.source.last_edited_time);
+  assert.equal(heading.content_hash, after.source.content_hash);
+  const append = {
+    page_id,
+    target_block_id: heading.block_id,
+    operation_id: randomUUID(),
+    expected_content_hash: heading.content_hash,
+    markdown: 'sectionneedle',
+  };
+  const receipt = await call('kb_append_blocks', append);
+  assert.equal(receipt.blocksInserted, 1);
+  assert.deepEqual(await call('kb_append_blocks', append), receipt);
+  const [sectionHit] = await call('kb_search', { query: 'sectionneedle' });
+  assert.deepEqual(sectionHit.heading_path, ['Observations']);
+  const section = await call('kb_get_page', { page_id });
+  const edit = {
+    page_id,
+    operation_id: randomUUID(),
+    expected_content_hash: section.source.content_hash,
+    markdown: section.body_markdown.replace('sectionneedle', 'editedneedle'),
+  };
+  const changedSection = await call('kb_update_page', edit);
+  assert.equal(changedSection.blocksUpdated, 1);
+  assert.equal(changedSection.blocksInserted + changedSection.blocksDeleted, 0);
+  assert.deepEqual(await call('kb_search', { query: 'sectionneedle' }), []);
+  const [editedHit] = await call('kb_search', { query: 'editedneedle' });
+  assert.equal(editedHit.block_id, sectionHit.block_id);
+  const beforeArchive = await call('kb_get_page', { page_id });
   const archive = {
     page_id,
     operation_id: randomUUID(),
-    expected_content_hash: after.source.content_hash,
+    expected_content_hash: beforeArchive.source.content_hash,
   };
   const archived = await call('kb_archive_page', archive);
   assert.deepEqual(await call('kb_archive_page', archive), archived);

@@ -39,14 +39,14 @@ On Windows, paths such as `C:/work/notion-agent-memory/dist/index.js` work in th
 
 1. Call `kb_status` to see the configured data source, cache counts, pending media count, and sync watermark.
 2. Call `kb_sync` with `{}` to build the initial index. Later calls request pages edited **at or after** the watermark. Use `{"force_full":true}` to rescan the source and reconcile pages that disappeared.
-3. Call `kb_search` with `{"query":"实验结果 latency"}`. Optionally supply `scope`, `kind`, `tags`, or `modality`. Results link directly to a Notion page or to a matching block within it.
+3. Call `kb_search` with `{"query":"实验结果 latency"}`. Optionally supply `scope`, `kind`, `tags`, or `modality`. Each block result includes its section headings in `heading_path` and links directly to that block.
 4. Pass a result's `page_id` to `kb_get_page` for its metadata, Markdown, block outline, and media assets.
 
 Search ranks word matches with SQLite FTS5 and BM25. `Intl.Segmenter` splits multilingual input into words. Multiple terms can match independently, and adjacent terms get a phrase boost. Image, audio, video, PDF, and file blocks carry captions and hosting metadata. The registry includes slots for persistent object URIs, checksums, OCR, and transcripts for a future processing stage.
 
 ## Write a page
 
-Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `kb_update_page`, and `kb_archive_page`. Supply the corresponding Notion connection capabilities. To create a page, generate a UUID for this logical operation and pass it to `kb_create_page`.
+Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `kb_update_page`, `kb_append_blocks`, and `kb_archive_page`. Supply the corresponding Notion connection capabilities. To create a page, generate a UUID for this logical operation and pass it to `kb_create_page`.
 
 ```json
 {
@@ -60,7 +60,21 @@ Set `KB_ENABLE_WRITES=true` and restart the server to expose `kb_create_page`, `
 }
 ```
 
-An update can change properties and append blocks. Updates and archives require a page ID and the `expected_last_edited_time` or `expected_content_hash` from the version you read. Retry a logical operation with its original UUID and request. The local SQLite ledger can return a completed result after restart. An interrupted write may stay pending if Notion's outcome is unknown. Inspect the Notion page before taking further action. Notion editors and independent caches can change the page between the precondition check and the write.
+To edit existing content, read `kb_get_page`, change the relevant text in its `body_markdown`, and send the edited body to `kb_update_page` as `markdown`. The display field `markdown` also includes the page title. A changed paragraph is patched under its original block ID, so links and comments attached to that block keep their target. Keep the media references and read-only markers from the original body. Receipts report `blocksUnchanged`, `blocksUpdated`, `blocksInserted`, and `blocksDeleted`.
+
+For a small addition, call `kb_append_blocks` with just the new fragment. The search hit contains the target block ID, block type, and indexed page version, so the client can append without requesting the page body. Use that version and a fresh operation UUID. This example adds a task at the end of a heading section.
+
+```json
+{
+  "page_id": "2f1aaee1-40c9-4939-8748-159dfec559aa",
+  "target_block_id": "d5d7c8dd-8f74-42da-b2a1-69b26136cbf9",
+  "operation_id": "e8a278e1-4748-4668-98c9-642828d858bf",
+  "expected_last_edited_time": "2026-11-29T08:00:00.000Z",
+  "markdown": "- [ ] Repeat the latency measurement"
+}
+```
+
+Omit `target_block_id` to append at the page root. For updates, appends and archives, pass `expected_last_edited_time` or `expected_content_hash` from the page you read. Retry with the same UUID, inputs and SQLite ledger. Check the Notion page if a write is pending after a network interruption. Other editors can change a page between a version check and a remote write.
 
 ## Source layout
 
@@ -69,7 +83,7 @@ src/
   config.ts                  Environment and cache settings
   domain/types.ts            Page, block, asset, and operation contracts
   storage/                   Versioned SQLite schema, FTS5, word segmentation
-  notion/                    Notion API, rate limiting, native block mapping
+  notion/                    Rich block AST, Markdown codec, reconciliation and Notion API
   service/knowledge-service.ts   Sync, retrieval, and idempotent mutations
   mcp/server.ts              Tool registration and input validation
   index.ts                   Stdio entry point

@@ -3,11 +3,32 @@ import type { Block, MediaAsset, PageFields, PageSnapshot } from '../domain/type
 import {
   mapBlock,
   mapPage,
-  toNotionBlock,
+  contentBlockToAst,
   toNotionProperties,
   validateSchema,
   type PropertySchema,
 } from './block-mapper.js';
+
+import { astFromBlocks, type AstBlock } from './ast.js';
+import { parseMarkdown } from './markdown-codec.js';
+import {
+  planReconciliation,
+  applyReconciliation,
+  type ReconcileStats,
+  type InsertPosition,
+} from './block-reconciler.js';
+import { appendPrepared, prepareInsertion, type InsertTree } from './block-insertion.js';
+
+function insertionStats(trees: InsertTree[]): ReconcileStats {
+  const pending = [...trees];
+  let blocksInserted = 0;
+  while (pending.length) {
+    const tree = pending.pop()!;
+    blocksInserted += tree.count;
+    for (const child of tree.descendants) pending.push(child);
+  }
+  return { blocksInserted, blocksDeleted: 0, blocksUpdated: 0, blocksUnchanged: 0 };
+}
 
 interface ClientOptions {
   token: string;
@@ -162,7 +183,7 @@ export class NotionApiClient {
             method,
             headers: {
               Authorization: `Bearer ${this.options.token}`,
-              'Notion-Version': '2025-09-03',
+              'Notion-Version': '2026-03-11',
               'Content-Type': 'application/json',
             },
             ...(payload === undefined ? {} : { body: payload }),
@@ -331,55 +352,153 @@ export class NotionApiClient {
     );
   }
 
-  private async prepare(fields: PageFields) {
+  private async properties(fields: PageFields): Promise<Json> {
+    if (
+      [fields.title, fields.kind, fields.scope, fields.tags].every((field) => field === undefined)
+    )
+      return {};
     try {
-      const properties = toNotionProperties(fields, await this.currentSchema());
-      const children = (fields.blocks ?? []).map(toNotionBlock);
-      if (children.length > 100) throw new Error('Notion supports up to 100 blocks per write');
-      return { properties, children };
+      return toNotionProperties(fields, await this.currentSchema());
     } catch (error) {
       throw new DefinitiveWriteError(
-        error instanceof Error ? error.message : 'Invalid native write',
+        error instanceof Error ? error.message : 'Invalid page properties',
         { cause: error },
       );
     }
   }
 
-  async createPage(fields: PageFields): Promise<{ id: string }> {
-    const { properties, children } = await this.prepare(fields);
-    const result = await this.request(
-      'pages',
-      'POST',
-      {
-        parent: { type: 'data_source_id', data_source_id: this.dataSourceId },
-        properties,
-        children,
-      },
-      true,
-    );
+  private content(fields: PageFields): AstBlock[] {
     try {
-      return { id: idOf(result.id) };
+      if (fields.markdown !== undefined && fields.blocks !== undefined)
+        throw new Error('Provide either markdown or blocks');
+      return fields.markdown !== undefined
+        ? parseMarkdown(fields.markdown)
+        : (fields.blocks ?? []).map(contentBlockToAst);
     } catch (error) {
-      throw new UncertainWriteError('Notion accepted the page but returned no usable ID', {
-        cause: error,
-      });
+      throw new DefinitiveWriteError(
+        error instanceof Error ? error.message : 'Invalid page content',
+        { cause: error },
+      );
     }
   }
 
-  async updatePage(pageId: string, fields: PageFields): Promise<{ id: string }> {
+  private appendPrepared(parentId: string, trees: InsertTree[], position: InsertPosition) {
+    return appendPrepared(parentId, trees, position, (parent, body) =>
+      this.request(`blocks/${parent}/children`, 'PATCH', body, true),
+    );
+  }
+
+  async patchBlock(id: string, payload: Json): Promise<void> {
+    await this.request(`blocks/${normalizeId(id)}`, 'PATCH', payload, true);
+  }
+
+  async archiveBlock(id: string): Promise<void> {
+    await this.request(`blocks/${normalizeId(id)}`, 'DELETE', undefined, true);
+  }
+
+  appendBlocks(
+    parentId: string,
+    nodes: AstBlock[],
+    position: InsertPosition = 'end',
+  ): Promise<string[]> {
+    return this.appendPrepared(parentId, prepareInsertion(nodes), position);
+  }
+
+  async appendSection(
+    parentId: string,
+    markdown: string,
+    position: InsertPosition = 'end',
+  ): Promise<ReconcileStats> {
+    const nodes = this.content({ markdown });
+    if (!nodes.length)
+      throw new DefinitiveWriteError('The section append needs at least one block');
+    const trees = prepareInsertion(nodes, true);
+    await this.appendPrepared(parentId, trees, position);
+    return insertionStats(trees);
+  }
+
+  async createPage(fields: PageFields): Promise<{ id: string }> {
+    const trees = prepareInsertion(this.content(fields), true);
+    const properties = await this.properties(fields);
+    const parent = { type: 'data_source_id', data_source_id: this.dataSourceId };
+    // Simple documents fit the create call. Deep or larger ones use fresh IDs from append responses.
+    const single = { parent, properties, children: trees.map((tree) => tree.block) };
+    const inline =
+      trees.every((tree) => !tree.descendants.length) &&
+      trees.reduce((sum, tree) => sum + tree.count, 0) <= 100 &&
+      Buffer.byteLength(JSON.stringify(single)) <= 500_000;
+    const result = await this.request(
+      'pages',
+      'POST',
+      inline ? single : { parent, properties, children: [] },
+      true,
+    );
+    try {
+      const id = idOf(result.id);
+      if (!inline) await this.appendPrepared(id, trees, 'end');
+      return { id };
+    } catch (error) {
+      throw new UncertainWriteError(
+        'Notion accepted the page; verify its content before retrying',
+        { cause: error },
+      );
+    }
+  }
+
+  async updatePage(
+    pageId: string,
+    fields: PageFields,
+    current?: PageSnapshot,
+  ): Promise<{ id: string; telemetry: ReconcileStats; noChanges?: true }> {
     const id = normalizeId(pageId);
-    const { properties, children } = await this.prepare(fields);
-    let propertiesWritten = false;
+    if (
+      current &&
+      (normalizeId(current.source.page_id) !== id ||
+        normalizeId(current.source.data_source_id) !== this.dataSourceId)
+    )
+      throw new DefinitiveWriteError(
+        'Snapshot does not belong to the requested page and data source',
+      );
+    const desired = this.content(fields);
+    if (fields.markdown !== undefined && !current) current = await this.getPage(id);
+    const plan =
+      fields.markdown === undefined
+        ? undefined
+        : planReconciliation(id, astFromBlocks(current!.blocks), desired);
+    const additions = plan ? [] : prepareInsertion(desired, true);
+    const properties = await this.properties(fields);
+    // Native metadata writes can be skipped when the caller supplied the fresh guarded snapshot.
+    if (current) {
+      for (const [name, patch] of Object.entries(properties)) {
+        const native = patch as Json;
+        const previous = current.source.raw_properties[name] as Json | undefined;
+        if (!previous) continue;
+        if (
+          ('title' in native && fields.title === current.source.title) ||
+          ('rich_text' in native && fields.scope === current.source.scope) ||
+          ('multi_select' in native &&
+            JSON.stringify(fields.tags) === JSON.stringify(current.source.tags)) ||
+          ('select' in native &&
+            (native.select as Json | null)?.name === (previous.select as Json | null)?.name)
+        )
+          delete properties[name];
+      }
+    }
+    let changedProperties = false;
     try {
       if (Object.keys(properties).length) {
         await this.request(`pages/${id}`, 'PATCH', { properties }, true);
-        propertiesWritten = true;
+        changedProperties = true;
       }
-      if (children.length) await this.request(`blocks/${id}/children`, 'PATCH', { children }, true);
-      return { id };
+      if (additions.length) await this.appendPrepared(id, additions, 'end');
+      const telemetry = plan ? await applyReconciliation(plan, this) : insertionStats(additions);
+      const changedBlocks =
+        telemetry.blocksUpdated + telemetry.blocksInserted + telemetry.blocksDeleted;
+      if (!changedProperties && changedBlocks === 0) return { id, telemetry, noChanges: true };
+      return { id, telemetry };
     } catch (error) {
-      if (propertiesWritten)
-        throw new UncertainWriteError('Page properties changed; verify appended blocks', {
+      if (changedProperties)
+        throw new UncertainWriteError('Page properties changed; verify remaining block mutations', {
           cause: error,
         });
       throw error;

@@ -25,6 +25,10 @@ const fields = {
   scope: z.string().exactOptional(),
   kind: kind.exactOptional(),
   tags: tags.exactOptional(),
+  markdown: z
+    .string()
+    .exactOptional()
+    .describe('Extended Markdown body, without the page title. Supply markdown or blocks.'),
   blocks: z
     .array(block)
     .exactOptional()
@@ -76,7 +80,7 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
     'kb_search',
     {
       description:
-        'Find indexed pages and blocks by text, captions, and transcripts. Results include exact Notion links.',
+        'Find indexed pages and blocks by text, captions, and transcripts. Results include the heading path, block type, exact Notion link and indexed page version for guarded edits.',
       inputSchema: z.strictObject({
         query: z.string().trim().min(1),
         scope: z.string().exactOptional(),
@@ -92,7 +96,8 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
   server.registerTool(
     'kb_get_page',
     {
-      description: 'Read indexed page metadata, Markdown, block outline, and media assets.',
+      description:
+        'Read page metadata, display Markdown, editable body_markdown, block outline, and media assets.',
       inputSchema: z.strictObject({ page_id: id }),
       annotations: { readOnlyHint: true },
     },
@@ -113,11 +118,25 @@ export function createMcpServer(service: KnowledgeService, enableWrites: boolean
       'kb_update_page',
       {
         description:
-          'Update selected native properties and append blocks. Supply a version from kb_get_page.',
+          'Edit page properties, reconcile the full Markdown body, or append legacy blocks. For a body edit, modify body_markdown from kb_get_page, retaining protected media and read-only markers. An empty Markdown body clears editable content on pages without protected blocks. Supply a version from kb_get_page.',
         inputSchema: z.strictObject({ ...target, title: title.exactOptional(), ...fields }),
         annotations: { idempotentHint: true },
       },
       async (input) => response(await service.updatePage(input)),
+    );
+    server.registerTool(
+      'kb_append_blocks',
+      {
+        description:
+          'Append a Markdown fragment to a page, editable container, or the end of a heading section. Omit target_block_id to append at the page root. Use the page version from kb_search or kb_get_page.',
+        inputSchema: z.strictObject({
+          ...target,
+          target_block_id: id.exactOptional(),
+          markdown: z.string().min(1),
+        }),
+        annotations: { destructiveHint: false, idempotentHint: true },
+      },
+      async (input) => response(await service.appendBlocks(input)),
     );
     server.registerTool(
       'kb_archive_page',

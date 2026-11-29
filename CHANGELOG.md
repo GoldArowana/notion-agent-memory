@@ -2,6 +2,8 @@
 
 ## 2.0.0 (unreleased)
 
+- Edit rich Markdown in place, preserve referenced media and read-only blocks, and append to a selected section with `kb_append_blocks`. Block search results include their heading path.
+
 - Introduce the V2 knowledge base with native Notion blocks, a local SQLite block and media index, and a new `kb_*` MCP tool interface.
 - Start with a separate V2 cache. The 0.x runtime, its journal format, and its private service adapters belong to the previous architecture.
 

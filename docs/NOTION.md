@@ -12,7 +12,7 @@
 | `NOTION_DATA_SOURCE_ID` | UUID of the target data source.                                                                                         |
 | `NOTION_ROOT_ID`        | Optional UUID of the direct parent page of the database. The server checks this binding.                                |
 | `KB_CACHE_PATH`         | Local SQLite file. Defaults to `~/.notion-agent-memory/v2/knowledge.sqlite`. A separate data source needs its own file. |
-| `KB_ENABLE_WRITES`      | `false` by default. Set to `true` to expose the three mutation tools and restart the MCP server.                        |
+| `KB_ENABLE_WRITES`      | `false` by default. Set to `true` to expose the four mutation tools and restart the MCP server.                         |
 
 The cache holds page text, file URLs, and mutation receipts. Give the server a private directory on a local disk where SQLite can create the database and its WAL side files. Use a single writer service for a given workflow. Separate host caches have separate operation ledgers.
 
@@ -41,4 +41,23 @@ Call `kb_sync` to pick up edits. A `force_full` sync also reconciles pages missi
 
 Search uses the local index. A page read can fetch a missing page by ID within the configured data source.
 
-For an update, use the page's `last_edited_time` or `content_hash` from `kb_get_page` as its precondition. Blocks supplied on update are appended. Omit them to edit properties alone. Create and update accept up to 100 blocks per operation. A successful mutation returns its `operation_id`, `page_id`, `action`, and `cache_refreshed`. If `cache_refreshed` is false, run `kb_sync` to refresh the local index. Use a fresh UUID for each new logical mutation. A retry must use the same UUID, inputs, and SQLite ledger. A pending operation requires checking the remote outcome. In particular, a property edit followed by a block append spans multiple remote requests and can partially succeed.
+For an update, use the page's `last_edited_time` or `content_hash` from `kb_get_page` as its precondition. Pass `markdown` to reconcile the edited body, `blocks` to append a flat list, or just the properties to change. A create also accepts either body format. The client uses Notion API version `2026-03-11`. It batches siblings in groups of at most 100 and uses the IDs returned by Notion to populate deeper children. [Notion append and position semantics](https://developers.notion.com/reference/patch-block-children)
+
+`kb_append_blocks` accepts a Markdown fragment. Omit the target to append to the page, specify an editable container to append children, or supply an ordinary heading ID to insert at the end of its section. Search hits carry the page version, so the client can submit the fragment directly from a hit. The server still reads the live page to verify the version and target, then refreshes its local snapshot after a successful edit.
+
+### Editing rich content
+
+`kb_get_page.body_markdown` is the editable body. A page mention uses `@[Title](notion://page/<uuid>)`. Inline math uses dollar signs, a block equation has its own `$$` fences, and list indentation expresses nesting. Tables use pipe syntax. Toggles use `<details><summary>…</summary>…</details>`. Alerts use `> [!NOTE]` or `> [!WARNING]`. Preserve the emitted attributes when editing a colored block or a table with custom header settings.
+
+| Content            | Example in the editable body                                                                                                                                                                                  |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Date mention       | `@[Review](notion://date/2026-11-29)`                                                                                                                                                                         |
+| Underline or color | `<u>Due today</u>`, `<span data-color="red">Urgent</span>`                                                                                                                                                    |
+| Code caption       | Put `:caption Measurement script` immediately after the closing code fence.                                                                                                                                   |
+| External media     | `!audio[Recorded interview](https://example.org/interview.ogg)`. Other directives include `!video`, `!pdf`, `!file`, `!bookmark`, and `!embed`. Use `![Caption](https://example.org/image.png)` for an image. |
+
+Hosted media uses a stable `notion://asset/<block_id>` reference in the body. Its current download URL and expiration are in `media_assets`. Editing a caption can update the existing native block. Read-only block markers identify unsupported native blocks. Removing a protected reference, including by deleting its parent, rejects the replacement before any remote writes. An empty Markdown body can clear a page containing only editable blocks.
+
+### Write receipts and failures
+
+The reconciliation counts refer to blocks. An unchanged body produces zero block mutations; a guarded update still reads the current page. A successful write returns its `operation_id`, `page_id`, `action`, and `cache_refreshed`. Block records, media, heading paths and full-text hits are updated in one SQLite page transaction. Notion and SQLite commit separately. If `cache_refreshed` is false, run `kb_sync` to repair the local index. Keep the original UUID and request when replaying a write. A partially applied remote operation stays pending and requires checking the page before taking further action.

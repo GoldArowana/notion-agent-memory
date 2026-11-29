@@ -48,7 +48,7 @@ const fixture = (handler, options = {}) => {
     fetch: async (input, init) => {
       const url = new URL(input);
       assert.equal(url.origin, 'https://api.notion.com');
-      assert.equal(init.headers['Notion-Version'], '2025-09-03');
+      assert.equal(init.headers['Notion-Version'], '2026-03-11');
       const call = {
         path: url.pathname.slice(4),
         method: init.method,
@@ -220,10 +220,19 @@ test('initial burst permits concurrency, then admissions wait for bucket refill'
 });
 
 test('native page creation, property and block append, and trash use Notion endpoints', async () => {
-  const { client, calls } = fixture(({ method }) => (method === 'GET' ? schema : { id: pageId }));
+  const { client, calls } = fixture(({ method, path }) =>
+    method === 'GET'
+      ? schema
+      : path.startsWith('blocks/')
+        ? list([{ id: uuid(90) }])
+        : { id: pageId },
+  );
   const fields = { title: 'Human readable', blocks: [{ type: 'quote', text: 'Take notes' }] };
   assert.deepEqual(await client.createPage(fields), { id: pageId });
-  assert.deepEqual(await client.updatePage(pageId, fields), { id: pageId });
+  assert.deepEqual(await client.updatePage(pageId, fields), {
+    id: pageId,
+    telemetry: { blocksInserted: 1, blocksDeleted: 0, blocksUpdated: 0, blocksUnchanged: 0 },
+  });
   assert.deepEqual(await client.archivePage(pageId), { id: pageId });
   const writes = calls.filter((c) => c.method !== 'GET');
   assert.deepEqual(
@@ -294,4 +303,156 @@ test('synced copies retain their reference but descendants are indexed only unde
     calls.some((c) => c.path === `blocks/${copy}/children`),
     false,
   );
+});
+
+test('append batches 100 siblings at stable positions and flushes four nested levels using returned IDs', async () => {
+  const fresh = (text, children = []) => ({
+    type: 'bulleted_list_item',
+    rich_text: [{ type: 'text', text }],
+    children,
+  });
+  const inserted = new Map();
+  let next = 350;
+  const { client, calls } = fixture(({ path, body }) => {
+    const parent = path.split('/')[1];
+    const ids = body.children.map((node) => {
+      assert.equal(node.bulleted_list_item.children, undefined);
+      assert.equal(node.id, undefined);
+      const id = uuid(++next);
+      inserted.set(node.bulleted_list_item.rich_text[0].text.content, { id, parent });
+      return { id };
+    });
+    assert.ok(ids.length <= 100);
+    return list(ids);
+  });
+  const levels = fresh('A', [fresh('B', [fresh('C', [fresh('D')])])]);
+  const siblings = [levels, ...Array.from({ length: 204 }, (_, i) => fresh(String(i)))];
+  const ids = await client.appendBlocks(pageId, siblings, 'start');
+  assert.equal(ids.length, 205);
+  const rootCalls = calls.filter((c) => c.path === 'blocks/' + pageId + '/children');
+  assert.deepEqual(
+    rootCalls.map((c) => c.body.children.length),
+    [100, 100, 5],
+  );
+  assert.deepEqual(
+    rootCalls.map((c) => c.body.position),
+    [
+      { type: 'start' },
+      { type: 'after_block', after_block: { id: ids[99] } },
+      { type: 'after_block', after_block: { id: ids[199] } },
+    ],
+  );
+  for (const [parent, child] of [
+    ['A', 'B'],
+    ['B', 'C'],
+    ['C', 'D'],
+  ]) {
+    assert.equal(inserted.get(child).parent, inserted.get(parent).id);
+  }
+});
+
+test('a new table has a real initial native row; later rows target its returned table ID', async () => {
+  const rows = ['Name', 'Value'].map((text) => ({
+    type: 'table_row',
+    cells: [[{ type: 'text', text }]],
+    children: [],
+  }));
+  const table = {
+    type: 'table',
+    table_width: 1,
+    has_column_header: true,
+    has_row_header: false,
+    children: rows,
+  };
+  const { client, calls } = fixture(({ path, body }) => {
+    if (path === 'blocks/' + pageId + '/children') {
+      assert.equal(body.children[0].table.children[0].table_row.cells[0][0].text.content, 'Name');
+      return list([{ id: uuid(990) }]);
+    }
+    assert.equal(path, 'blocks/' + uuid(990) + '/children');
+    assert.equal(body.children[0].table_row.cells[0][0].text.content, 'Value');
+    return list([{ id: uuid(991) }]);
+  });
+  assert.deepEqual(await client.appendBlocks(pageId, [table]), [uuid(990)]);
+  const invalid = { ...table, children: [rows[0], { ...rows[1], cells: [] }] };
+  await assert.rejects(async () => client.appendBlocks(pageId, [invalid]), DefinitiveWriteError);
+  assert.equal(calls.length, 2);
+});
+
+test('large page creation batches native blocks and classifies failures after creating the page as uncertain', async () => {
+  const blocks = Array.from({ length: 102 }, (_, i) => ({ type: 'paragraph', text: 'line ' + i }));
+  for (const failLast of [false, true]) {
+    let sequence = 1200;
+    const { client, calls } = fixture(({ method, path, body }) => {
+      if (method === 'GET') return schema;
+      if (path === 'pages') {
+        assert.deepEqual(body.children, []);
+        return { id: pageId };
+      }
+      if (failLast && body.children.length === 2) return new Response(null, { status: 400 });
+      return list(body.children.map(() => ({ id: uuid(++sequence) })));
+    });
+    const write = client.createPage({ title: 'Many blocks', blocks });
+    if (failLast) await assert.rejects(write, UncertainWriteError);
+    else assert.deepEqual(await write, { id: pageId });
+    assert.deepEqual(
+      calls.filter((c) => c.method === 'PATCH').map((c) => c.body.children.length),
+      [100, 2],
+    );
+  }
+});
+
+test('block edits use PATCH and DELETE and incomplete successful append receipts remain uncertain', async () => {
+  const { client, calls } = fixture(({ method, path }) =>
+    path.endsWith('/children') ? list([]) : { id: uuid(90) },
+  );
+  const caption = { image: { caption: rich('Revised caption') } };
+  await client.patchBlock(uuid(90), caption);
+  await client.archiveBlock(uuid(90));
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.path, c.body]),
+    [
+      ['PATCH', 'blocks/' + uuid(90), caption],
+      ['DELETE', 'blocks/' + uuid(90), undefined],
+    ],
+  );
+  await assert.rejects(
+    client.appendBlocks(pageId, [{ type: 'divider', children: [] }], 'end'),
+    UncertainWriteError,
+  );
+  assert.equal(calls.length, 3);
+});
+
+test('requests split below the UTF-8 payload limit before they reach 100 blocks', async () => {
+  let sequence = 2000;
+  const { client, calls } = fixture(({ body }) => {
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) <= 500_000);
+    return list(body.children.map(() => ({ id: uuid(++sequence) })));
+  });
+  const nodes = Array.from({ length: 15 }, () => ({
+    type: 'paragraph',
+    rich_text: [{ type: 'text', text: '\u9f99'.repeat(18000) }],
+    children: [],
+  }));
+  const ids = await client.appendBlocks(pageId, nodes, 'end');
+  assert.equal(ids.length, nodes.length);
+  assert.ok(calls.length > 1);
+});
+
+test('a guarded unchanged Markdown body returns the zero-mutation receipt without touching Notion', async () => {
+  const { client, calls } = fixture(({ path }) => {
+    if (path.startsWith('data_sources/')) return schema;
+    if (path.startsWith('pages/')) return page;
+    return list([block(30, 'paragraph', { rich_text: rich('Same text') })]);
+  });
+  const before = await client.getPage(pageId);
+  const reads = calls.length;
+  const result = await client.updatePage(
+    pageId,
+    { title: 'Field notes', markdown: 'Same text' },
+    before,
+  );
+  assert.equal(result.noChanges, true);
+  assert.equal(result.telemetry.blocksUnchanged, 1);
+  assert.equal(calls.length, reads);
 });

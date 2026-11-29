@@ -12,6 +12,9 @@ import {
   type PageSnapshot,
 } from '../domain/types.js';
 
+import { nativeRichText, nodeFromNative, plainSpans, type AstBlock, type AstSpan } from './ast.js';
+import { renderBlockFragment } from './markdown-codec.js';
+
 type JsonObject = Record<string, unknown>;
 const kinds: ReadonlySet<string> = new Set(KINDS);
 const modalities: ReadonlySet<string> = new Set(MODALITIES);
@@ -76,26 +79,14 @@ export function validateSchema(dataSource: unknown): PropertySchema {
   return schema;
 }
 
-function nativeRichText(text: string): JsonObject[] {
-  // Notion limits each run to 2000 characters and each rich_text array to 100 items.
-  // Use UTF-16 length conservatively, keeping surrogate pairs in the same run.
-  const runs: JsonObject[] = [];
-  for (let start = 0; start < text.length;) {
-    if (runs.length === 100)
-      throw new Error('Text exceeds the Notion limit for one rich text array.');
-    let end = Math.min(start + 2000, text.length);
-    const unit = text.charCodeAt(end - 1);
-    if (end < text.length && unit >= 0xd800 && unit <= 0xdbff) end--;
-    runs.push({ type: 'text', text: { content: text.slice(start, end) } });
-    start = end;
-  }
-  return runs;
+function textSpans(text: string): AstSpan[] {
+  return text ? [{ type: 'text', text }] : [];
 }
 
 export function toNotionProperties(fields: PageFields, schema: PropertySchema): JsonObject {
   const pairs: [string, unknown][] = [];
   if (fields.title !== undefined)
-    pairs.push([schema.title, { title: nativeRichText(fields.title) }]);
+    pairs.push([schema.title, { title: nativeRichText(textSpans(fields.title)) }]);
   for (const field of ['kind', 'scope', 'tags'] as const) {
     if (fields[field] === undefined) continue;
     const column = schema[field];
@@ -109,83 +100,49 @@ export function toNotionProperties(fields: PageFields, schema: PropertySchema): 
         column.name,
         column.type === 'select'
           ? { select: value ? { name: value } : null }
-          : { rich_text: nativeRichText(value) },
+          : { rich_text: nativeRichText(textSpans(value)) },
       ]);
     }
   }
   return Object.fromEntries(pairs);
 }
 
-export function toNotionBlock(input: ContentBlock): JsonObject {
-  const type = input.type;
-  let payload: JsonObject;
+/** Convenience input for clients which supply a flat list of text or external media blocks. */
+export function contentBlockToAst(input: ContentBlock): AstBlock {
   if ('url' in input) {
     const url = new URL(input.url);
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    if (!['http:', 'https:'].includes(url.protocol))
       throw new Error('Media blocks require an external HTTP(S) URL.');
-    }
-    payload = {
-      type: 'external',
-      external: { url: input.url },
-      caption: nativeRichText(input.caption ?? ''),
-      ...(type === 'file' ? { name: url.pathname.split('/').at(-1) || 'file' } : {}),
+    return {
+      type: input.type,
+      url: input.url,
+      hosting_type: 'external',
+      caption: textSpans(input.caption ?? ''),
+      ...(input.type === 'file' ? { name: url.pathname.split('/').at(-1) || 'file' } : {}),
+      children: [],
     };
-  } else {
-    if (input.text === undefined) throw new Error(`The ${type} block requires text.`);
-    payload = { rich_text: nativeRichText(input.text) };
-    if (type === 'code') {
-      payload.language = input.language ?? 'plain text';
-      if (input.caption) payload.caption = nativeRichText(input.caption);
-    }
   }
-  return { object: 'block', type, [type]: payload };
-}
-
-function runText(raw: unknown): string {
-  const run = record(raw);
-  return (
-    string(run.plain_text) ||
-    string(record(run.text).content) ||
-    string(record(run.equation).expression)
-  );
+  if (input.type === 'code')
+    return {
+      type: 'code',
+      rich_text: textSpans(input.text),
+      language: input.language ?? 'plain text',
+      caption: textSpans(input.caption ?? ''),
+      children: [],
+    };
+  return { type: input.type, rich_text: textSpans(input.text), children: [] };
 }
 
 function plain(runs: unknown): string {
-  return list(runs).map(runText).join('');
-}
-
-function escapeInline(text: string): string {
-  return text.replace(/[\\`*_[\]<>~]/g, '\\$&');
-}
-
-function destination(url: string): string {
-  if (!/^(https?:\/\/|mailto:|tel:)/i.test(url)) return '';
-  return '<' + url.replace(/[<>\s\\]/g, (char) => encodeURIComponent(char)) + '>';
-}
-
-function ticks(text: string, minimum: number): string {
-  let size = minimum;
-  for (const match of text.matchAll(/`+/g)) size = Math.max(size, match[0].length + 1);
-  return '`'.repeat(size);
-}
-
-function markdown(runs: unknown): string {
+  // Extract display text even for native mentions that can only be passed through.
   return list(runs)
-    .map((raw) => {
-      const run = record(raw);
-      const text = runText(run);
-      const style = record(run.annotations);
-      let md = escapeInline(text);
-      if (style.code && text) {
-        const fence = ticks(text, 1);
-        const pad = /^[` ]|[` ]$/.test(text) ? ' ' : '';
-        md = fence + pad + text + pad + fence;
-      }
-      if (style.bold) md = '**' + md + '**';
-      if (style.italic) md = '_' + md + '_';
-      if (style.strikethrough) md = '~~' + md + '~~';
-      const url = destination(string(run.href) || string(record(record(run.text).link).url));
-      return url ? '[' + md + '](' + url + ')' : md;
+    .map((value) => {
+      const run = record(value);
+      return (
+        string(run.plain_text) ||
+        string(record(run.text).content) ||
+        string(record(run.equation).expression)
+      );
     })
     .join('');
 }
@@ -213,75 +170,18 @@ function readAsset(
   };
 }
 
-function renderBlock(type: string, data: JsonObject, asset: MediaAsset | null): [string, string] {
-  const text = plain(data.rich_text);
-  const md = markdown(data.rich_text);
-  const caption = plain(data.caption);
-  const mdCaption = markdown(data.caption);
-  if (asset) {
-    const name = string(data.name);
-    const label = mdCaption || escapeInline(name || type);
-    const url = destination(asset.original_url);
-    return [
-      [caption, ...(name && name !== caption ? [name] : [])].filter(Boolean).join('\n'),
-      url ? (type === 'image' ? '![' : '[') + label + '](' + url + ')' : label,
-    ];
+function indexedText(node: AstBlock, data: JsonObject): string {
+  if (node.type === 'table_row') return node.cells.map(plainSpans).join(' | ');
+  if (node.type === 'readonly' && node.original_type === 'table_row')
+    return list(data.cells).map(plain).join(' | ');
+  if (node.type === 'equation') return node.expression;
+  if (node.type === 'bookmark' || node.type === 'embed') {
+    return [plainSpans(node.caption), node.url].filter(Boolean).join(' ');
   }
-  switch (type) {
-    case 'heading_1':
-    case 'heading_2':
-    case 'heading_3':
-    case 'heading_4':
-      return [text, '#'.repeat(Number(type.at(-1))) + ' ' + md];
-    case 'bulleted_list_item':
-      return [text, '- ' + md];
-    case 'numbered_list_item':
-      return [text, '1. ' + md];
-    case 'to_do':
-      return [text, (data.checked ? '- [x] ' : '- [ ] ') + md];
-    case 'quote':
-    case 'callout':
-      return [text, md.replace(/^/gm, '> ')];
-    case 'code': {
-      const fence = ticks(text, 3);
-      const language = string(data.language).replace(/[\r\n`]/g, '');
-      const body = fence + language + '\n' + text + '\n' + fence;
-      return [
-        [text, caption].filter(Boolean).join('\n'),
-        mdCaption ? body + '\n\n' + mdCaption : body,
-      ];
-    }
-    case 'table_row': {
-      const cells = list(data.cells);
-      return [
-        cells.map(plain).join(' | '),
-        '| ' + cells.map((cell) => markdown(cell).replaceAll('|', '\\|')).join(' | ') + ' |',
-      ];
-    }
-    case 'divider':
-      return ['', '---'];
-    case 'equation':
-      return [string(data.expression), '$$' + string(data.expression) + '$$'];
-    case 'child_page':
-    case 'child_database':
-      return [string(data.title), escapeInline(string(data.title))];
-    case 'bookmark':
-    case 'embed':
-    case 'link_preview': {
-      const address = string(data.url);
-      const url = destination(address);
-      return [
-        [caption, address].filter(Boolean).join(' '),
-        url ? '[' + (mdCaption || type) + '](' + url + ')' : mdCaption,
-      ];
-    }
-    case 'paragraph':
-      return [text, md];
-    default: {
-      const label = text || caption || string(data.title) || plain(data.title);
-      return [label, md || mdCaption || escapeInline(label || '[' + type + ']')];
-    }
-  }
+  const text = 'rich_text' in node ? plainSpans(node.rich_text) : plain(data.rich_text);
+  const caption = 'caption' in node ? plainSpans(node.caption) : plain(data.caption);
+  const label = string(data.name) || string(data.title) || plain(data.title);
+  return [...new Set([text, caption, label].filter(Boolean))].join('\n');
 }
 
 export function mapBlock(
@@ -296,7 +196,7 @@ export function mapBlock(
   const type = string(entry.type) || 'unsupported';
   const payload = record(entry[type]);
   const asset = isModality(type) ? readAsset(type, payload, id, page) : null;
-  const [text, fragment] = renderBlock(type, payload, asset);
+  const node = nodeFromNative(id, type, payload);
   return {
     block: {
       block_id: id,
@@ -304,8 +204,8 @@ export function mapBlock(
       parent_block_id: parentBlockId === null ? null : normalizeId(parentBlockId),
       position,
       block_type: type,
-      plain_text: text,
-      markdown_fragment: fragment,
+      plain_text: indexedText(node, payload),
+      markdown_fragment: renderBlockFragment(node),
       rich_metadata: payload,
       last_edited_time: string(entry.last_edited_time),
     },

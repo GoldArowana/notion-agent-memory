@@ -1,5 +1,6 @@
 import { canonicalHash, DefinitiveWriteError, normalizeId } from '../domain/types.js';
 import type {
+  AppendBlocksInput,
   ArchiveInput,
   CreateInput,
   PageFields,
@@ -7,6 +8,9 @@ import type {
   SearchInput,
   UpdateInput,
 } from '../domain/types.js';
+import { astFromBlocks, nodeFromNative } from '../notion/ast.js';
+import { renderMarkdown } from '../notion/markdown-codec.js';
+import type { ReconcileStats } from '../notion/block-reconciler.js';
 import type { SqliteStore } from '../storage/sqlite-store.js';
 
 export interface KnowledgeApi {
@@ -14,7 +18,16 @@ export interface KnowledgeApi {
   listPages(since: string | null): AsyncIterable<{ id: string; last_edited_time: string }>;
   getPage(id: string): Promise<PageSnapshot>;
   createPage(fields: PageFields & { title: string }): Promise<{ id: string }>;
-  updatePage(id: string, fields: PageFields): Promise<{ id: string }>;
+  updatePage(
+    id: string,
+    fields: PageFields,
+    current?: PageSnapshot,
+  ): Promise<{ id: string; telemetry: ReconcileStats; noChanges?: true }>;
+  appendSection(
+    parentId: string,
+    markdown: string,
+    position?: 'end' | { after: string },
+  ): Promise<ReconcileStats>;
   archivePage(id: string): Promise<{ id: string }>;
 }
 
@@ -24,8 +37,8 @@ interface ServiceOptions {
   enableWrites: boolean;
 }
 
-type Action = 'create' | 'update' | 'archive';
-interface WriteResult {
+type Action = 'create' | 'update' | 'append' | 'archive';
+interface WriteResult extends Partial<ReconcileStats> {
   action: Action;
   operation_id: string;
   page_id: string;
@@ -46,44 +59,14 @@ function hasExpiredMedia(page: PageSnapshot): boolean {
   );
 }
 
-function describePage({ source, blocks, media_assets }: PageSnapshot) {
+function describePage(page: PageSnapshot) {
+  const { source, blocks, media_assets } = page;
+  const body_markdown = renderMarkdown(astFromBlocks(blocks));
   const depths = new Map<string, number>();
-  const tables = new Map<string, { rows: string[]; indent: string; hasHeader: boolean }>();
-  const fragments: (string | string[])[] = [`# ${source.title}`];
-  // SqliteStore supplies document order, with each parent preceding its children.
   const outline = blocks.map((block) => {
     const parent = block.parent_block_id;
     const depth = parent === null ? 0 : (depths.get(parent) ?? 0) + 1;
     depths.set(block.block_id, depth);
-    const indent = '  '.repeat(depth);
-    const table = parent === null ? undefined : tables.get(parent);
-    if (block.block_type === 'table') {
-      const rows: string[] = [];
-      tables.set(block.block_id, {
-        rows,
-        indent,
-        hasHeader: block.rich_metadata.has_column_header === true,
-      });
-      fragments.push(rows);
-    } else if (block.block_type === 'table_row' && table) {
-      const row = table.indent + block.markdown_fragment.replace(/\r?\n/g, '<br>');
-      if (table.rows.length === 0) {
-        const cells = block.rich_metadata.cells;
-        const width = Array.isArray(cells) ? Math.max(1, cells.length) : 1;
-        table.rows.push(table.hasHeader ? row : table.indent + '|' + ' |'.repeat(width));
-        table.rows.push(table.indent + '|' + ' --- |'.repeat(width));
-        if (!table.hasHeader) table.rows.push(row);
-      } else {
-        table.rows.push(row);
-      }
-    } else if (block.markdown_fragment) {
-      fragments.push(
-        block.markdown_fragment
-          .split('\n')
-          .map((line) => indent + line)
-          .join('\n'),
-      );
-    }
     return {
       block_id: block.block_id,
       parent_block_id: parent,
@@ -93,11 +76,73 @@ function describePage({ source, blocks, media_assets }: PageSnapshot) {
       plain_text: block.plain_text,
     };
   });
-  const markdown = fragments
-    .map((part) => (Array.isArray(part) ? part.join('\n') : part))
-    .filter(Boolean)
-    .join('\n\n');
-  return { source, markdown, outline, media_assets };
+  const markdown = ['# ' + source.title, body_markdown].filter(Boolean).join('\n\n');
+  return { source, markdown, body_markdown, outline, media_assets };
+}
+
+const childContainers = new Set([
+  'paragraph',
+  'quote',
+  'bulleted_list_item',
+  'numbered_list_item',
+  'to_do',
+  'toggle',
+  'callout',
+]);
+function headingLevel(type: string): number {
+  return /^heading_[123]$/.test(type) ? Number(type.at(-1)) : 0;
+}
+
+/** A plain heading is a section delimiter. Its content is held by following siblings. */
+function appendDestination(
+  page: PageSnapshot,
+  target?: string,
+): { parent: string; position: 'end' | { after: string } } {
+  const pageId = page.source.page_id;
+  if (!target || target === pageId) return { parent: pageId, position: 'end' };
+  const blocksById = new Map(page.blocks.map((block) => [block.block_id, block]));
+  const block = blocksById.get(target);
+  if (!block) throw new DefinitiveWriteError('Target block is outside the guarded page');
+  const astType = (row: PageSnapshot['blocks'][number]) =>
+    nodeFromNative(row.block_id, row.block_type, row.rich_metadata).type;
+  for (let ancestorId = block.parent_block_id; ancestorId !== null;) {
+    const ancestor = blocksById.get(ancestorId);
+    if (!ancestor || astType(ancestor) === 'readonly') {
+      throw new DefinitiveWriteError('Cannot append inside a read-only subtree');
+    }
+    ancestorId = ancestor.parent_block_id;
+  }
+  if (astType(block) === 'readonly') {
+    throw new DefinitiveWriteError(
+      'Target is a read-only block and does not support editable children',
+    );
+  }
+  const level = headingLevel(block.block_type);
+  if (level && block.rich_metadata.is_toggleable !== true) {
+    let last = block;
+    const siblings = page.blocks
+      .filter(
+        (sibling) =>
+          sibling.parent_block_id === block.parent_block_id && sibling.position > block.position,
+      )
+      .sort((a, b) => a.position - b.position);
+    for (const sibling of siblings) {
+      const nextLevel = headingLevel(sibling.block_type);
+      if (nextLevel && nextLevel <= level) break;
+      last = sibling;
+    }
+    return { parent: block.parent_block_id ?? pageId, position: { after: last.block_id } };
+  }
+  if (!childContainers.has(block.block_type) && !level) {
+    throw new DefinitiveWriteError('Target block does not support editable children');
+  }
+  return { parent: block.block_id, position: 'end' };
+}
+
+function validateContent(fields: PageFields): void {
+  if (fields.blocks !== undefined && fields.markdown !== undefined) {
+    throw new DefinitiveWriteError('Provide either markdown or blocks for the page body');
+  }
 }
 
 /** A single service instance coordinates mutations and cache refreshes for one bound data source. */
@@ -190,22 +235,45 @@ export class KnowledgeService {
     });
   }
 
-  createPage(input: CreateInput) {
+  async createPage(input: CreateInput) {
+    validateContent(input);
     return this.write('create', input, () => this.api.createPage(input));
   }
 
   async updatePage(input: UpdateInput) {
+    validateContent(input);
     if (
       input.title === undefined &&
       input.kind === undefined &&
       input.scope === undefined &&
       input.tags === undefined &&
+      input.markdown === undefined &&
       !input.blocks?.length
     ) {
       throw new Error('Update requires at least one page property or block');
     }
     const id = normalizeId(input.page_id);
-    return this.write('update', { ...input, page_id: id }, () => this.api.updatePage(id, input));
+    return this.write('update', { ...input, page_id: id }, (current) =>
+      this.api.updatePage(id, input, current),
+    );
+  }
+
+  async appendBlocks(input: AppendBlocksInput) {
+    if (!input.markdown.trim())
+      throw new DefinitiveWriteError('Append requires a Markdown fragment');
+    const id = normalizeId(input.page_id);
+    const normalized = {
+      ...input,
+      page_id: id,
+      ...(input.target_block_id === undefined
+        ? {}
+        : { target_block_id: normalizeId(input.target_block_id) }),
+    };
+    return this.write('append', normalized, async (current) => {
+      const { parent, position } = appendDestination(current!, normalized.target_block_id);
+      const telemetry = await this.api.appendSection(parent, input.markdown, position);
+      return { id, telemetry };
+    });
   }
 
   archivePage(input: ArchiveInput) {
@@ -217,7 +285,8 @@ export class KnowledgeService {
     if (!input.expected_last_edited_time && !input.expected_content_hash) {
       throw new DefinitiveWriteError('Provide expected_last_edited_time or expected_content_hash');
     }
-    const { source } = await this.fetchBoundPage(id);
+    const page = await this.fetchBoundPage(id);
+    const { source } = page;
     if (source.status !== 'active') throw new DefinitiveWriteError('Page is archived');
     if (
       input.expected_last_edited_time &&
@@ -231,19 +300,27 @@ export class KnowledgeService {
     ) {
       throw new DefinitiveWriteError('Conflict: content_hash changed');
     }
+    return page;
   }
 
   private async write(
     action: Action,
-    input: CreateInput | UpdateInput | ArchiveInput,
-    mutate: () => Promise<{ id: string }>,
+    input: CreateInput | UpdateInput | ArchiveInput | AppendBlocksInput,
+    mutate: (
+      current?: PageSnapshot,
+    ) => Promise<{ id: string; telemetry?: ReconcileStats; noChanges?: true }>,
   ): Promise<WriteResult> {
     if (!this.options.enableWrites) throw new Error('Writes are disabled');
     const operationId = normalizeId(input.operation_id);
     const target = 'page_id' in input ? input.page_id : null;
     const hash = canonicalHash({ action, ...input, operation_id: operationId });
     return this.serialize(async () => {
-      const { fresh, operation } = this.store.claimOperation(operationId, hash, action, target);
+      const { fresh, operation } = this.store.claimOperation(
+        operationId,
+        hash,
+        action === 'append' ? 'update' : action,
+        target,
+      );
       if (!fresh) {
         if (operation.request_hash !== hash)
           throw new Error('Operation ID was used with a different request');
@@ -259,9 +336,10 @@ export class KnowledgeService {
           message: error instanceof Error ? error.message : 'Write failed',
         });
       };
+      let current: PageSnapshot | undefined;
       try {
         await this.api.validateSchema();
-        if ('page_id' in input) await this.preflight(input.page_id, input);
+        if ('page_id' in input) current = await this.preflight(input.page_id, input);
       } catch (error) {
         // A transient read failure happened before any mutation was dispatched.
         if (error instanceof DefinitiveWriteError) recordFailure(error);
@@ -269,8 +347,13 @@ export class KnowledgeService {
         throw error;
       }
       let id: string;
+      let telemetry: ReconcileStats | undefined;
+      let confirmedSnapshot: PageSnapshot | undefined;
       try {
-        id = normalizeId((await mutate()).id);
+        const response = await mutate(current);
+        id = normalizeId(response.id);
+        telemetry = response.telemetry;
+        if (response.noChanges) confirmedSnapshot = current;
         if (target !== null && target !== id)
           throw new Error('Unexpected page ID in mutation response');
       } catch (error) {
@@ -283,10 +366,16 @@ export class KnowledgeService {
           { cause: error },
         );
       }
-      const result = { action, operation_id: operationId, page_id: id, cache_refreshed: true };
+      const result = {
+        action,
+        operation_id: operationId,
+        page_id: id,
+        cache_refreshed: true,
+        ...telemetry,
+      };
       try {
         if (action === 'archive') this.store.markArchived(id);
-        else this.store.upsertPage(await this.fetchBoundPage(id));
+        else this.store.upsertPage(confirmedSnapshot ?? (await this.fetchBoundPage(id)));
       } catch {
         // The remote operation has succeeded. Cache repair must never replay a mutation.
         result.cache_refreshed = false;

@@ -3,10 +3,14 @@ import test from 'node:test';
 import {
   mapBlock,
   mapPage,
-  toNotionBlock,
+  contentBlockToAst,
   toNotionProperties,
   validateSchema,
 } from '../dist/notion/block-mapper.js';
+import { nativeBlock } from '../dist/notion/ast.js';
+import { parseMarkdown } from '../dist/notion/markdown-codec.js';
+
+const toNotionBlock = (input) => nativeBlock(contentBlockToAst(input));
 
 const database = '971eb3bb-edb9-47b4-80c6-a5f954c3bbcf';
 const page = '3d6aa413-8f13-48cd-9559-d42a507d86d4';
@@ -110,7 +114,7 @@ test('native text, list, quote and code writes stay human readable across UTF-16
     assert.equal(entry[type].rich_text[0].text.content, '真实 text');
     assert.equal(entry.object, 'block');
   }
-  assert.throws(() => toNotionBlock({ type: 'quote', text: 'a'.repeat(200001) }), /limit/);
+  assert.throws(() => toNotionBlock({ type: 'quote', text: 'a'.repeat(200001) }), /100|limit/);
 });
 
 test('media blocks preserve captions, hosted URL expiries and external links for all modalities', () => {
@@ -148,15 +152,17 @@ test('media blocks preserve captions, hosted URL expiries and external links for
 test('renders rich styles, links, mentions, tables and fenced code while preserving future block payloads', () => {
   const runs = [
     rich('Link', { href: 'https://example.org/a(b)', annotations: { bold: true } }),
-    { type: 'mention', plain_text: ' @Jane' },
+    { type: 'mention', mention: { type: 'page', page: { id: page } }, plain_text: ' @Jane' },
     { type: 'equation', equation: { expression: 'x+y' } },
   ];
   const heading = mapBlock(rawBlock('heading_2', { rich_text: runs }), page, null, 0).block;
   assert.equal(heading.plain_text, 'Link @Janex+y');
-  assert.match(
-    heading.markdown_fragment,
-    /^## \[\*\*Link\*\*\]\(<https:\/\/example.org\/a\(b\)>\)/,
-  );
+  const [decoded] = parseMarkdown(heading.markdown_fragment);
+  assert.equal(decoded.type, 'heading_2');
+  assert.equal(decoded.rich_text[0].href, 'https://example.org/a(b)');
+  assert.equal(decoded.rich_text[0].annotations.bold, true);
+  assert.equal(decoded.rich_text[1].mention.pageId, page);
+  assert.equal(decoded.rich_text[2].expression, 'x+y');
   const row = mapBlock(
     rawBlock('table_row', { cells: [[rich('a|b')], [rich('内容')]] }),
     page,
@@ -175,7 +181,23 @@ test('renders rich styles, links, mentions, tables and fenced code while preserv
   const metadata = { important: { unknown: true } };
   const unknown = mapBlock(rawBlock('future_type', metadata), page, null, 3).block;
   assert.deepEqual(unknown.rich_metadata, metadata);
-  assert.equal(unknown.markdown_fragment, '\\[future\\_type\\]');
+  const [marker] = parseMarkdown(unknown.markdown_fragment);
+  assert.equal(marker.type, 'readonly');
+  assert.equal(marker.original_type, 'future_type');
+  assert.equal(marker.id, block);
+});
+
+test('an unsupported table mention remains searchable and retains its native row for read-only editing', () => {
+  const mention = {
+    type: 'mention',
+    plain_text: '@Reviewer',
+    mention: { type: 'user', user: { id: page } },
+  };
+  const payload = { cells: [[mention], [rich('signed off')]] };
+  const { block: stored } = mapBlock(rawBlock('table_row', payload), page, null, 0);
+  assert.equal(stored.plain_text, '@Reviewer | signed off');
+  assert.deepEqual(stored.rich_metadata, payload);
+  assert.equal(parseMarkdown(stored.markdown_fragment)[0].id, block);
 });
 
 test('content hashes ignore rotating hosted download credentials and bookkeeping but detect actual content changes', () => {

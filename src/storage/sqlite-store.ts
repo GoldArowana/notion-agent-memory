@@ -9,6 +9,7 @@ import {
   type SearchInput,
   type Source,
 } from '../domain/types.js';
+import { headingPaths } from '../notion/block-index.js';
 import { initialize, transaction } from './schema.js';
 import { matchExpression, searchable } from './segmenter.js';
 
@@ -153,6 +154,7 @@ export class SqliteStore {
     const source = page.source;
     const pageId = normalizeId(source.page_id);
     const sourceId = normalizeId(source.data_source_id);
+    const paths = headingPaths(page.blocks);
     transaction(this.db, () => {
       this.ensureBound(sourceId);
       this.stmt(saveSource).run(
@@ -174,12 +176,10 @@ export class SqliteStore {
         ON CONFLICT(page_id) WHERE block_id IS NULL DO UPDATE SET title=excluded.title,tags=excluded.tags
         WHERE (title,tags) IS NOT (excluded.title,excluded.tags)`,
       ).run(pageId, searchable(source.title), searchable(source.tags.join(' ')));
-      const blockIds = new Set<string>();
       for (const block of page.blocks) {
         const id = normalizeId(block.block_id);
-        if (normalizeId(block.page_id) !== pageId || blockIds.has(id))
-          throw new Error('Invalid or duplicate block in page snapshot.');
-        blockIds.add(id);
+        if (normalizeId(block.page_id) !== pageId)
+          throw new Error('Block belongs to another page.');
         const parent = block.parent_block_id === null ? null : normalizeId(block.parent_block_id);
         // A block moved between pages may still have cached assets on the previous page.
         this.stmt('DELETE FROM blocks WHERE block_id=? AND page_id<>?').run(id, pageId);
@@ -191,7 +191,7 @@ export class SqliteStore {
           block.block_type,
           block.plain_text,
           block.markdown_fragment,
-          JSON.stringify(block.rich_metadata),
+          JSON.stringify({ native: block.rich_metadata, heading_path: paths.get(id)! }),
           block.last_edited_time,
         );
       }
@@ -203,7 +203,7 @@ export class SqliteStore {
         const blockId = normalizeId(item.block_id);
         if (
           normalizeId(item.page_id) !== pageId ||
-          !blockIds.has(blockId) ||
+          !paths.has(blockId) ||
           assetIds.has(item.asset_id)
         )
           throw new Error('Invalid or duplicate media in page snapshot.');
@@ -233,7 +233,7 @@ export class SqliteStore {
       for (const { block_id } of this.stmt('SELECT block_id FROM blocks WHERE page_id=?').all(
         pageId,
       )) {
-        if (!blockIds.has(String(block_id)))
+        if (!paths.has(String(block_id)))
           this.stmt('DELETE FROM blocks WHERE block_id=?').run(block_id!);
       }
       for (const block of page.blocks) {
@@ -274,7 +274,7 @@ export class SqliteStore {
     for (const { rich_metadata_json, ...fields } of blockRows) {
       const block = {
         ...fields,
-        rich_metadata: JSON.parse(rich_metadata_json) as Block['rich_metadata'],
+        rich_metadata: JSON.parse(rich_metadata_json).native as Block['rich_metadata'],
       };
       const siblings = children.get(block.parent_block_id) ?? [];
       siblings.push(block);
@@ -355,7 +355,8 @@ export class SqliteStore {
       values.push(input.modality);
     }
     const rows = this.stmt(
-      `SELECT c.page_id, c.block_id, s.title,s.tags_json,s.kind,s.scope,
+      `SELECT c.page_id, c.block_id, b.block_type, s.title,s.tags_json,s.kind,s.scope, s.content_hash,s.last_edited_time,
+      coalesce(json_extract(b.rich_metadata_json,'$.heading_path'),'[]') AS heading_path,
       CASE WHEN c.block_id IS NULL THEN s.title ELSE
         trim(b.plain_text || ' ' || coalesce((SELECT group_concat(m.transcript_or_ocr,' ') FROM media_assets m WHERE m.block_id=c.block_id),''))
       END AS excerpt,
@@ -374,7 +375,11 @@ export class SqliteStore {
       return {
         page_id: pageId,
         block_id: blockId,
+        block_type: row.block_type === null ? null : String(row.block_type),
+        content_hash: String(row.content_hash),
+        last_edited_time: String(row.last_edited_time),
         title: String(row.title),
+        heading_path: JSON.parse(String(row.heading_path)) as string[],
         kind: row.kind as Source['kind'],
         scope: String(row.scope),
         tags: JSON.parse(String(row.tags_json)) as string[],

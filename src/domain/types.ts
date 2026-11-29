@@ -76,6 +76,7 @@ export interface PageFields {
   scope?: string;
   tags?: string[];
   blocks?: ContentBlock[];
+  markdown?: string;
 }
 export interface CreateInput extends PageFields {
   operation_id: string;
@@ -88,6 +89,12 @@ export interface Preconditions {
 export interface UpdateInput extends PageFields, Preconditions {
   page_id: string;
   operation_id: string;
+}
+export interface AppendBlocksInput extends Preconditions {
+  page_id: string;
+  target_block_id?: string;
+  operation_id: string;
+  markdown: string;
 }
 export interface ArchiveInput extends Preconditions {
   page_id: string;
