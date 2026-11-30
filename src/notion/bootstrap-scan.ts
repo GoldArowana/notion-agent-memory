@@ -283,21 +283,16 @@ export async function scanLegacy(
           if (!inventoryOnly) warn('Skipped ' + id + ' (verified reading copy)');
           continue;
         }
-        if (verdict === 'unverified') {
-          group.archive = false;
-          warn('Retained ' + id + ' (reading wrapper could not be verified)');
-          continue;
-        }
         const note = salvageLegacyPage(row, blocks);
         if (note.status === 'ready') {
-          if (!inventoryOnly)
-            warn('Rescued ' + id + ' (distinct reading edition or missing original)');
-          if (!inventoryOnly)
+          if (!inventoryOnly) {
+            warn('Rescued ' + id + ' (independent reading edition)');
             group.notes.push({
               id,
               edited: row.last_edited_time,
               record: { ...note, tags: [...new Set([...note.tags, 'legacy-reading'])] },
             });
+          }
         } else {
           group.archive = false;
           group.complete = false;

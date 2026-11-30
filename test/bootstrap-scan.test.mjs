@@ -197,11 +197,18 @@ test('reading projection deduplication depends on a readable original and actual
     truncated: false,
     unknown_block_ids: [],
   };
-  assert.equal((await scan()).archive, false);
+  const copiedOnUncertainty = async () => {
+    const group = await scan();
+    assert.ok(
+      group.archive &&
+        group.notes.some((n) => n.id === copy.id && n.record.tags.includes('legacy-reading')),
+    );
+  };
+  await copiedOnUncertainty();
   s.markdown.set(original.id, { ...exportValue, truncated: true });
-  assert.equal((await scan()).archive, false);
+  await copiedOnUncertainty();
   s.markdown.set(original.id, { ...exportValue, warnings: ['fixture'] });
-  assert.equal((await scan()).archive, false);
+  await copiedOnUncertainty();
   s.markdown.set(original.id, exportValue);
   const full = await s.run();
   assert.equal(full.groups.find((gr) => gr.id === c.db.id).notes[0].record.markdown, body);
@@ -216,4 +223,46 @@ test('reading projection deduplication depends on a readable original and actual
   assert.notEqual(updated.fingerprint, g.fingerprint);
   f.pages.delete(original.id);
   assert.ok((await scan()).notes.some((n) => n.id === copy.id));
+});
+
+test('CLI saves a human-edited reading footer as an independent native edition before retiring the source', async (t) => {
+  const f = await bootstrapFixture(t),
+    old = f.database(f.root.id, 'Legacy', schema(primary)),
+    readingDb = f.database(f.root.id, 'Reading', schema(reading));
+  const body = 'Identical bench measurements.',
+    comment = 'Human addition: keep the raw data for recalibration.';
+  const original = f.page(owner('data_source_id', old.source.id), 'Test bench');
+  par(f, original, body);
+  const values = Object.fromEntries(
+    Object.entries({
+      原始ID: original.id,
+      原始版本: hash('fixture revision'),
+      正文校验: hash(body),
+    }).map(([key, value]) => [key, { type: 'rich_text', rich_text: rich(value) }]),
+  );
+  const readingPage = f.page(owner('data_source_id', readingDb.source.id), 'Test bench', {
+    properties: { ...values, 原始记录: { type: 'url', url: original.url } },
+  });
+  par(f, readingPage, body);
+  f.append(readingPage.id, {
+    type: 'toggle',
+    toggle: {
+      rich_text: rich('来源与同步核验'),
+      children: [{ type: 'paragraph', paragraph: { rich_text: rich(comment) } }],
+    },
+  });
+  const applied = await f.run(['--apply']);
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.ok(readingDb.db.in_trash, applied.stdout + '\n' + applied.stderr);
+  const rescued = [...f.pages.values()].filter((p) =>
+    p.properties.Tags?.multi_select?.some((t) => t.name === 'legacy-reading'),
+  );
+  assert.equal(rescued.length, 1);
+  const blocks = f.childrenOf(rescued[0].id);
+  assert.ok(blocks[0].paragraph.rich_text.some((s) => s.text.content === body));
+  const footer = blocks.find((b) => b.type === 'toggle');
+  assert.equal(footer.toggle.rich_text[0].text.content, '来源与同步核验');
+  assert.ok(
+    f.childrenOf(footer.id).some((b) => b.paragraph?.rich_text[0].text.content === comment),
+  );
 });
