@@ -188,7 +188,7 @@ test('context stale refresh warms a cold cache, honors freshness and bounds retr
   const offline = JSON.parse(
     await runContext(args, {
       ...options,
-      syncTimeoutMs: 60,
+      syncTimeoutMs: 250,
       fetch: async () => {
         requested++;
         return new Response('Private failure detail', {
@@ -206,7 +206,7 @@ test('context stale refresh warms a cold cache, honors freshness and bounds retr
   const stalled = JSON.parse(
     await runContext(args, {
       ...options,
-      syncTimeoutMs: 60,
+      syncTimeoutMs: 250,
       fetch: () => new Promise(() => {}),
     }),
   );

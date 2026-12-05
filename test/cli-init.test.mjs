@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -274,7 +274,10 @@ test('init discovers database data sources, validates direct IDs, and explains m
     ['--import', preload, entry, 'init', '--', ...binArgs],
     commandOptions,
   );
-  assert.equal(JSON.parse(bin.stdout).env_file, join(f.dir, 'new.env'));
+  assert.equal(
+    await realpath(JSON.parse(bin.stdout).env_file),
+    await realpath(join(f.dir, 'new.env')),
+  );
   const direct = ['--data-source', source.id, '--no-sync', '--non-interactive', '--json'];
   assert.equal(JSON.parse(await runInit(direct, options)).data_source_id, source.id);
   f.faults.intercept = () => 403;

@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.github
+.tools
+.cache
+artifacts
+coverage
+test
+.env
+.env.*
+*.sqlite*
+*.db*
+*.log
+*.tgz
