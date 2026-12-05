@@ -1,6 +1,28 @@
 # Notion Agent Memory
 
-Give an agent a session-start brief, recall a decision with its evidence, or replace a belief while keeping its history. The pages stay readable in Notion. A result can point to a paragraph, diagram, PDF page, or time range in a recording. Run the server locally over stdio or share one authenticated HTTP daemon across clients.
+Give Codex and Claude Code a shared record of project decisions that you can read and edit in Notion. When a decision changes, a new session can find the current answer using the old terminology, cite the paragraph behind it, or look up what was true on an earlier date.
+
+[中文快速上手](docs/QUICKSTART.zh-CN.md) · [Connect your Notion workspace](#run-the-server) · [Glama directory listing](https://glama.ai/mcp/servers/GoldArowana/notion-agent-memory)
+
+## Try it without a Notion account
+
+With Node.js 24.22.1 or later, clone the repo and run the demo. After installing dependencies, the demo runs locally with sample data and no API keys.
+
+```sh
+git clone https://github.com/GoldArowana/notion-agent-memory.git
+cd notion-agent-memory
+npm ci
+npm run demo
+```
+
+One MCP session records that the catalog uses MySQL, updates the decision to PostgreSQL, and exits. A second, read-only session searches for **MySQL** twice. Each answer includes the source paragraph and its sample block ID.
+
+| Search | As of      | Source paragraph returned                                        |
+| ------ | ---------- | ---------------------------------------------------------------- |
+| MySQL  | Today      | The catalog uses PostgreSQL for transactional inventory updates. |
+| MySQL  | 2023-01-01 | The catalog uses MySQL.                                          |
+
+The demo uses the real memory tools with a simulated Notion API and a temporary SQLite index. Both the sample pages and the index are discarded when it exits. [Demo source](scripts/demo.mjs)
 
 ## Run the server
 

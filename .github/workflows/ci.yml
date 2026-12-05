@@ -28,4 +28,5 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - run: npm run check
+      - run: node scripts/demo.mjs
       - run: npm pack --dry-run --ignore-scripts

@@ -17,6 +17,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "build": "node scripts/clean.mjs && tsc && node scripts/build-vector-kernel.mjs",
+    "predemo": "npm run build",
+    "demo": "node scripts/demo.mjs",
     "prenotion:bootstrap": "npm run build",
     "notion:bootstrap": "node scripts/bootstrap-fresh-notion.ts",
     "bench:vector": "node scripts/bench-vector.mjs",
