@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/absolute/path/to/node\" -- \"/absolute/path/to/notion-agent-memory/dist/index.js\" context --auto-scope --sync-if-stale --format claude-hook --env-file \"/absolute/path/to/private/.env\""
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -41,6 +41,25 @@ export interface MemoryFilter {
   as_of_iso?: string;
 }
 
+type BootstrapFilter = Pick<MemoryFilter, 'as_of_iso' | 'scope' | 'tiers'> & {
+  includeGlobalScopes?: boolean;
+};
+export type BootstrapRow = Pick<
+  MemoryRecord,
+  'page_id' | 'title' | 'scope' | 'memory_tier' | 'trust_tier'
+>;
+
+function bootstrapWhere(filter: BootstrapFilter) {
+  if (!filter.includeGlobalScopes) return memoryWhere(filter);
+  const { scope, ...visibility } = filter;
+  const where = memoryWhere(visibility);
+  // Select from sources once, even when the requested scope is itself a global alias.
+  return {
+    sql: where.sql + " AND s.scope IN ('','global',?)",
+    params: [...where.params, scope ?? null],
+  };
+}
+
 // Passed explicitly by reminder validation, never read from public recall filters.
 type ControlVisibility = 'hide-trigger-controls' | 'include-trigger-controls';
 
@@ -206,42 +225,50 @@ export class MemoryStore {
     );
   }
   /** Only materialize core summaries that could fit. Keep the total for fair budget allocation. */
-  bootstrapCore(filter: Pick<MemoryFilter, 'as_of_iso' | 'scope'>, limit: number) {
-    const where = memoryWhere({ ...filter, tiers: ['core'] });
-    const rows = this.stmt(
-      'SELECT s.page_id,s.title,s.scope,s.memory_tier,count(*) OVER () AS total ' +
+  bootstrapCore(filter: BootstrapFilter, limit: number) {
+    const rows = [...this.bootstrapCoreRows(filter, limit)];
+    return { rows, total: rows[0]?.total ?? 0 };
+  }
+  bootstrapCoreRows(filter: BootstrapFilter, limit = -1) {
+    const where = bootstrapWhere({ ...filter, tiers: ['core'] });
+    return this.stmt(
+      'SELECT s.page_id,s.title,s.scope,s.memory_tier,s.trust_tier,count(*) OVER () AS total ' +
         visible +
         where.sql +
         ' ORDER BY s.importance DESC,s.page_id LIMIT ?',
-    ).all(...where.params, limit) as unknown as (Pick<
-      MemoryRecord,
-      'page_id' | 'title' | 'scope' | 'memory_tier'
-    > & { total: number })[];
-    return { rows, total: rows[0]?.total ?? 0 };
+    ).iterate(...where.params, limit) as unknown as Iterable<BootstrapRow & { total: number }>;
   }
 
   bootstrapRecent(
-    filter: Pick<MemoryFilter, 'scope'> & { as_of_iso: string },
+    filter: BootstrapFilter & { as_of_iso: string },
     limit: number,
     halfLives: Record<'episodic' | 'procedural', number>,
   ) {
-    const where = memoryWhere(filter);
+    return [...this.bootstrapRecentRows(filter, halfLives, limit)];
+  }
+
+  bootstrapRecentRows(
+    filter: BootstrapFilter & { as_of_iso: string },
+    halfLives: Record<'episodic' | 'procedural', number>,
+    limit = -1,
+  ) {
+    const where = bootstrapWhere(filter);
     // Enumerate eligible pages in table order within the selected scope. The
     // temporal index orders by validity start and causes scattered page reads.
     return this.stmt(
-      `SELECT s.page_id,s.title,s.scope,s.memory_tier FROM sources s INDEXED BY memory_bootstrap_scope
+      `SELECT s.page_id,s.title,s.scope,s.memory_tier,s.trust_tier FROM sources s INDEXED BY memory_bootstrap_scope
        JOIN active_data_sources d USING(data_source_id) WHERE s.status='active' AND ${recentTiers}` +
         where.sql +
         `
       ORDER BY 0.2*s.importance + 0.15*memory_activation(?,s.occurred_at,s.last_accessed_at,s.access_count,s.importance,
         CASE s.memory_tier WHEN 'episodic' THEN ? ELSE ? END) DESC,s.occurred_at DESC,s.page_id LIMIT ?`,
-    ).all(
+    ).iterate(
       ...where.params,
       Date.parse(filter.as_of_iso),
       halfLives.episodic,
       halfLives.procedural,
       limit,
-    ) as unknown as Pick<MemoryRecord, 'page_id' | 'title' | 'scope' | 'memory_tier'>[];
+    ) as unknown as Iterable<BootstrapRow>;
   }
 
   list(

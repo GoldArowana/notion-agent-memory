@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import type { Toolset } from '../config.js';
 import {
   EPISTEMIC_STATUSES,
   MEMORY_TIERS,
@@ -10,6 +12,27 @@ import { externalEmbedUrl } from '../service/media-ingestion.js';
 
 const id = z.string().regex(NOTION_ID_PATTERN);
 const operationId = z.uuid().describe('Reuse the same UUID and arguments for a retry.');
+export const optionalOperationId = operationId
+  .exactOptional()
+  .describe(
+    'Omit for a new operation. To retry, supply the receipt UUID and the original arguments.',
+  );
+
+export async function runMcpMutation<T extends { operation_id?: string }, R>(
+  input: T,
+  dispatch: (args: T & { operation_id: string }) => R,
+) {
+  const operation_id = input.operation_id ?? randomUUID();
+  try {
+    return await dispatch({ ...input, operation_id });
+  } catch (error) {
+    if (input.operation_id !== undefined) throw error;
+    // The service may already have dispatched the write. Keep its retry key visible.
+    const message = error instanceof Error ? error.message : 'Mutation failed';
+    throw new Error(message + ' (operation_id: ' + operation_id + ')', { cause: error });
+  }
+}
+
 const instant = z.iso.datetime({ offset: true });
 const weight = z.number().min(0).max(1);
 const scope = z.string().exactOptional();
@@ -22,6 +45,8 @@ export const bootstrapInput = z.strictObject({
   scope,
   max_tokens: maxTokens,
   context_query: contextQuery,
+  include_global_core: z.boolean().exactOptional(),
+  sync_if_stale: z.boolean().exactOptional(),
 });
 
 export const recallInput = z.strictObject({
@@ -64,7 +89,7 @@ const expandInput = z
 
 const armInput = z
   .strictObject({
-    operation_id: operationId,
+    operation_id: optionalOperationId,
     page_id: id.exactOptional(),
     scope,
     trigger_kind: z.enum(['semantic_context', 'time_window']),
@@ -88,7 +113,7 @@ const armInput = z
   );
 
 const observation = {
-  operation_id: operationId,
+  operation_id: optionalOperationId,
   text: z
     .string()
     .min(1)
@@ -126,7 +151,7 @@ function validMedia(input: {
 const mediaMessage =
   'Provide either media_url with optional modality and caption or an existing asset_id';
 
-export const rememberInput = z
+const mcpRememberInput = z
   .strictObject({
     ...observation,
     auto_reconcile: z.boolean().exactOptional(),
@@ -140,6 +165,9 @@ export const rememberInput = z
         (input.target_page_id !== undefined) && !(input.resolution && input.auto_reconcile),
     'Merge and supersede require target_page_id. Choose caller-directed resolution or auto_reconcile.',
   );
+
+// HTTP callers must supply their own retry key, including on the first delivery.
+export const rememberInput = mcpRememberInput.safeExtend({ operation_id: operationId });
 
 const supersedeInput = z
   .strictObject({ ...observation, old_page_id: id })
@@ -160,13 +188,18 @@ export interface MemoryTools {
   bootstrap(input: z.infer<typeof bootstrapInput>): unknown;
   recall(input: z.infer<typeof recallInput>): unknown;
   remember(input: z.infer<typeof rememberInput>): unknown;
-  supersede(input: z.infer<typeof supersedeInput>): unknown;
+  supersede(input: z.infer<typeof supersedeInput> & { operation_id: string }): unknown;
   consolidateMemories(input: z.infer<typeof consolidateInput>): unknown;
   expand(input: z.infer<typeof expandInput>): CallToolResult | Promise<CallToolResult>;
-  armTrigger(input: z.infer<typeof armInput>): unknown;
+  armTrigger(input: z.infer<typeof armInput> & { operation_id: string }): unknown;
 }
 
-export function registerMemoryTools(server: McpServer, memory: MemoryTools, writes: boolean) {
+export function registerMemoryTools(
+  server: McpServer,
+  memory: MemoryTools,
+  writes: boolean,
+  toolset: Toolset = 'full',
+) {
   const response = (value: unknown) => ({
     content: [{ type: 'text' as const, text: JSON.stringify(value) }],
   });
@@ -174,7 +207,7 @@ export function registerMemoryTools(server: McpServer, memory: MemoryTools, writ
     'memory_bootstrap',
     {
       description:
-        'Load active core memories and recent salient context for a session. The default budget is 2000 tokens. Supply context_query to check and consume applicable reminders.',
+        'Load core and recent memories in 2000 tokens by default. Use include_global_core to layer user preferences over a project, sync_if_stale to refresh stale data, and context_query to check and consume applicable reminders.',
       inputSchema: bootstrapInput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
@@ -200,40 +233,41 @@ export function registerMemoryTools(server: McpServer, memory: MemoryTools, writ
     },
     async (input) => memory.expand(input),
   );
-  server.registerTool(
-    'memory_consolidate',
-    {
-      description: writes
-        ? 'Preview episodic evidence and proposed semantic or procedural memories. To commit, send dry_run=false and an operation UUID.'
-        : 'Preview episodic evidence and proposed memories in read-only mode.',
-      inputSchema: consolidateInput,
-      annotations: writes ? { destructiveHint: false } : { readOnlyHint: true },
-    },
-    async (input) => {
-      if (!writes && input.dry_run === false) throw new Error('Memory writes are disabled');
-      return response(await memory.consolidateMemories(input));
-    },
-  );
-  if (!writes) return;
+  if (toolset === 'full')
+    server.registerTool(
+      'memory_consolidate',
+      {
+        description: writes
+          ? 'Preview episodic evidence and proposed semantic or procedural memories. To commit, send dry_run=false and an operation UUID.'
+          : 'Preview episodic evidence and proposed memories in read-only mode.',
+        inputSchema: consolidateInput,
+        annotations: writes ? { destructiveHint: false } : { readOnlyHint: true },
+      },
+      async (input) => {
+        if (!writes && input.dry_run === false) throw new Error('Memory writes are disabled');
+        return response(await memory.consolidateMemories(input));
+      },
+    );
+  if (!writes || toolset === 'minimal') return;
   server.registerTool(
     'memory_arm_trigger',
     {
       description:
         'Create a visible reminder for a future time or matching context. max_fires defaults to one. Zero permits recurring alerts. Matching recall or bootstrap returns the payload to the caller.',
       inputSchema: armInput,
-      annotations: { destructiveHint: false, idempotentHint: true },
+      annotations: { destructiveHint: false, idempotentHint: false },
     },
-    async (input) => response(await memory.armTrigger(input)),
+    async (input) => response(await runMcpMutation(input, (args) => memory.armTrigger(args))),
   );
   server.registerTool(
     'memory_remember',
     {
       description:
         'Record an observation. Supply an explicit resolution and target for a merge or supersession; auto_reconcile requests a model decision.',
-      inputSchema: rememberInput,
-      annotations: { destructiveHint: false, idempotentHint: true },
+      inputSchema: mcpRememberInput,
+      annotations: { destructiveHint: false, idempotentHint: false },
     },
-    async (input) => response(await memory.remember(input)),
+    async (input) => response(await runMcpMutation(input, (args) => memory.remember(args))),
   );
   server.registerTool(
     'memory_supersede',
@@ -241,8 +275,8 @@ export function registerMemoryTools(server: McpServer, memory: MemoryTools, writ
       description:
         'Replace an outdated memory with new evidence and retain its history and source link.',
       inputSchema: supersedeInput,
-      annotations: { destructiveHint: false, idempotentHint: true },
+      annotations: { destructiveHint: false, idempotentHint: false },
     },
-    async (input) => response(await memory.supersede(input)),
+    async (input) => response(await runMcpMutation(input, (args) => memory.supersede(args))),
   );
 }

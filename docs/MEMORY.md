@@ -8,13 +8,19 @@ Sync the intended data sources with `kb_sync`. Ordinary Notion pages then partic
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `memory_bootstrap`   | Optional `scope` and `max_tokens` (1–32,768, default 2,000). Builds a local brief with pinned core memories first, followed by salient episodic or procedural summaries. |
 | `memory_recall`      | Required `query`. Narrow with `scope`, `tiers`, `modality` and `limit` (1–100, default 10). Use `as_of_iso` and `include_history` to explore earlier beliefs.            |
-| `memory_remember`    | Write an observation with `operation_id` and `text`. Optional metadata, media, or reconciliation settings are described below.                                           |
-| `memory_supersede`   | Supply a new observation, an `operation_id`, and the `old_page_id` it replaces.                                                                                          |
+| `memory_remember`    | Write an observation with `text` and optional metadata, media, or reconciliation settings.                                                                               |
+| `memory_supersede`   | Supply a new observation and the `old_page_id` it replaces.                                                                                                              |
 | `memory_consolidate` | Preview lessons derived from episodic evidence. A commit needs write access and an `operation_id`.                                                                       |
 | `memory_expand`      | Read full text for a page or selected chunk IDs. Optionally return native MCP image content from the asset vault.                                                        |
-| `memory_arm_trigger` | Register a scoped reminder with a visible Notion control page. Requires write access and a stable operation UUID.                                                        |
+| `memory_arm_trigger` | Register a scoped reminder with a visible Notion control page. Requires write access.                                                                                    |
 
 `memory_bootstrap` budgets the UTF-8 bytes of its `context` plus the serialized alert list when it contains reminders. Its outer JSON metadata is outside this budget. Check `omitted_core` to see how many pinned memories did not fit. Bootstrap leaves recall counters unchanged.
+
+With a project scope, pass `include_global_core: true` to include core memories from both the empty scope and the literal `global` scope. The default keeps the existing scope selection. Project episodes and procedures get priority over fallback procedures from the empty scope. Pass `sync_if_stale: false` to read the cache immediately or `true` to request a refresh, using the configured staleness interval when available.
+
+Harnesses that support MCP resources can read `memory://context/{scope}` with the scope encoded as one URI path segment. For example, `memory://context/engine%2Frelease` loads the `engine/release` project. These resources layer the global profile by default. The context compiler also exports Markdown, XML, and Claude Code `SessionStart` JSON formatters. The brief's byte budget includes Markdown headings, page anchors, warnings, and reminder actions. The XML and hook JSON wrappers add transport overhead.
+
+For MCP calls to `memory_remember`, `memory_supersede`, or `memory_arm_trigger`, the server generates an omitted operation UUID and includes it in the receipt. To retry after a lost response, supply your own `operation_id` on the first call and reuse it with the same arguments. The HTTP endpoint `POST /api/v1/memory/remember` requires the caller's UUID.
 
 Recall keeps the identifiers needed to expand a hit and reopen its source. If a query only matches an obsolete term, the server can follow its local supersession chain to the eligible replacement. A hit found this way carries `matched_via: "supersedes"`. By default a recall increments the local access counter once per returned page. Set `reinforce: false` for evaluation runs. Reads and local counter updates are available with Notion writes disabled.
 

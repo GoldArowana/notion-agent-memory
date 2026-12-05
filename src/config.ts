@@ -1,41 +1,19 @@
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { loadAssetConfig } from './assets/config.js';
-import { loadAiConfig } from './ai/provider.js';
+import { loadAiConfig } from './ai/provider-http.js';
 import { loadEmbeddingConfig } from './ai/embeddings.js';
 import { loadHttpConfig } from './transports/http-config.js';
 import { loadMemoryRankingConfig } from './search/memory-ranking.js';
-import { normalizeId } from './domain/types.js';
+import { loadCacheConfig, readId } from './cache-config.js';
 
-const roles = ['sources', 'notes', 'entities', 'general'] as const;
-type SourceRole = (typeof roles)[number];
+export { loadCacheConfig };
 
-function readId(name: string, value: string | undefined) {
-  if (!value?.trim()) throw new Error(name + ' is required');
-  try {
-    return normalizeId(value.trim());
-  } catch {
-    throw new Error(name + ' must be a Notion UUID');
-  }
-}
+export type Toolset = 'full' | 'memory' | 'minimal';
 
-function extraSources(value: string | undefined, primary: string) {
-  const registered = new Map<string, SourceRole>();
-  for (const entry of value?.trim() ? value.split(',') : []) {
-    const parts = entry.trim().split('=');
-    const role = parts.length === 1 ? 'general' : parts[0]?.trim();
-    if (parts.length > 2 || !roles.includes(role as SourceRole))
-      throw new Error('KB_EXTRA_DATA_SOURCE_IDS contains an unknown source role');
-    const id = readId('KB_EXTRA_DATA_SOURCE_IDS', parts.at(-1));
-    if (id === primary) continue;
-    if (registered.has(id) && registered.get(id) !== role)
-      throw new Error('KB_EXTRA_DATA_SOURCE_IDS assigns conflicting roles to one source');
-    registered.set(id, role as SourceRole);
-  }
-  return {
-    extraDataSourceIds: [...registered.keys()],
-    extraDataSourceRoles: Object.fromEntries(registered),
-  };
+function readToolset(value: string | undefined): Toolset {
+  const toolset = value?.trim() || 'full';
+  if (toolset === 'full' || toolset === 'memory' || toolset === 'minimal') return toolset;
+  throw new Error('KB_TOOLSET must be full, memory or minimal');
 }
 
 function integerSetting(name: string, value: string | undefined, min: number, max: number) {
@@ -49,7 +27,7 @@ function integerSetting(name: string, value: string | undefined, min: number, ma
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const token = env.NOTION_TOKEN?.trim();
   if (!token) throw new Error('NOTION_TOKEN is required');
-  const dataSourceId = readId('NOTION_DATA_SOURCE_ID', env.NOTION_DATA_SOURCE_ID);
+  const cache = loadCacheConfig(env);
   const enableWrites = flag(env, 'KB_ENABLE_WRITES');
   const autoEnrichNotion = flag(env, 'KB_AUTO_ENRICH_NOTION');
   const consolidationIntervalSeconds =
@@ -61,10 +39,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     ) ?? 0;
   if (consolidationIntervalSeconds && !enableWrites)
     throw new Error('Scheduled memory consolidation requires KB_ENABLE_WRITES=true');
-  const configuredPath = env.KB_CACHE_PATH?.trim();
-  const cachePath = configuredPath
-    ? resolve(configuredPath)
-    : join(homedir(), '.notion-agent-memory', 'v2', 'knowledge.sqlite');
   const webhookPort = integerSetting('KB_WEBHOOK_PORT', env.KB_WEBHOOK_PORT, 1, 65535);
   const intervalSeconds =
     integerSetting(
@@ -83,14 +57,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   return {
     ...transport,
     token,
-    dataSourceId,
-    ...extraSources(env.KB_EXTRA_DATA_SOURCE_IDS, dataSourceId),
+    ...cache,
     ...(env.NOTION_ROOT_ID?.trim() ? { rootId: readId('NOTION_ROOT_ID', env.NOTION_ROOT_ID) } : {}),
-    cachePath,
-    ...loadAssetConfig(env, cachePath),
+    ...loadAssetConfig(env, cache.cachePath),
     ai: loadAiConfig(env),
     embeddings: loadEmbeddingConfig(env),
     memoryRanking: loadMemoryRankingConfig(env),
+    toolset: readToolset(env.KB_TOOLSET),
+    autoSyncStaleSeconds:
+      integerSetting('KB_AUTO_SYNC_STALE_SECONDS', env.KB_AUTO_SYNC_STALE_SECONDS, 0, 86400) ?? 0,
     consolidationIntervalSeconds,
     enableWrites,
     autoEnrichNotion,

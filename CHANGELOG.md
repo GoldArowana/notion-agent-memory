@@ -1,6 +1,16 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.1.0 (2026-12-05)
+
+### Harness-First Context Engine & Zero-Friction DX
+
+- **Layered Global User Profile + Project Context (`include_global_core`)**: `memory_bootstrap` and the new `compileContextBrief` compiler layer global user core memories (`scope` empty or `global`) with project-scoped core, recalled decisions, procedures, and due reminders under strict UTF-8 byte budgets and provenance firewalls.
+- **Native MCP Resources, Prompts & Focused Toolsets**: Added `memory://profile`, `memory://context`, `memory://context/{scope}`, and `memory://status` resources, `load-user-context` and `save-session-memory` prompts, and `KB_TOOLSET=memory|minimal|full` (`memory` cuts tool-schema bloat to 8 focused tools). Everyday MCP write tools now auto-generate `operation_id` when omitted while preserving explicit UUID retries.
+- **Smart Lazy Staleness Sync (`KB_AUTO_SYNC_STALE_SECONDS`)**: Single-flight coalesced incremental refresh with bounded timeout and graceful offline fallback to local SQLite cache, without pruning other clients' registered sources in shared caches.
+- **Full CLI (`notion-agent-memory`)**: Added `init` (Notion URL parsing, auto-provisioning or database source discovery, `--seed-profile` starter templates), `connect` (one-command safe merge for Claude Code + `SessionStart` hook, Codex TOML, Cursor, Windsurf, Antigravity, Claude Desktop, OpenClaw, and generic MCP), `context` (`markdown` / `json` / `claude-hook` / `xml` + `--auto-scope`), `doctor`, `status`, `sync`, `remember`, `recall`, `serve`, and upgraded `demo`.
+- **Drop-In Harness Kit & Bilingual Presentation**: Added universal `skills/notion-agent-memory/SKILL.md`, per-harness snippets under `integrations/`, starter memory templates, architectural SVG diagrams, bilingual `README.md` / `README.zh-CN.md`, `glama.json`, and `server.json`. Verified across 477 tests with zero new runtime dependencies.
+
+## 2.0.0
 
 - Add `npm run notion:bootstrap` to preview a root, provision linked V2 databases, import readable legacy notes and warm a local search index.
 

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.GoldArowana/notion-agent-memory",
+  "title": "Notion Agent Memory",
+  "description": "Recall, capture, and update human-editable Notion memories with block-level citations.",
+  "repository": {
+    "url": "https://github.com/GoldArowana/notion-agent-memory",
+    "source": "github"
+  },
+  "version": "2.1.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://{host}/mcp",
+      "variables": {
+        "host": {
+          "description": "HTTPS hostname of your own running Notion Agent Memory daemon.",
+          "isRequired": true
+        }
+      },
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer followed by a space and the daemon's KB_HTTP_AUTH_TOKEN.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

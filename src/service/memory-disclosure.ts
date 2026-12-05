@@ -25,6 +25,7 @@ function display(
   compact: boolean,
   full?: { body: string; external: boolean },
   needsExpansion = false,
+  includeCompactScores = false,
 ) {
   const row = rows.get(hit.chunk_id);
   if (!row || (level === 'l2' && !full)) return null;
@@ -57,6 +58,7 @@ function display(
   if (compact || level === 'l0')
     return {
       ...head,
+      ...(includeCompactScores ? { memory_score: hit.memory_score } : {}),
       ...(hit.block_id === null ? {} : { block_id: hit.block_id }),
       ...(hit.asset_id === null ? {} : { asset_id: hit.asset_id }),
       ...(hit.start_ms === null ? {} : { start_ms: hit.start_ms, end_ms: hit.end_ms }),
@@ -117,7 +119,7 @@ function measure(result: { tokens_used: number }) {
 export function packRecall(
   ranked: Ranked,
   store: DisclosureStore,
-  input: { detail_level?: DetailLevel; max_tokens?: number },
+  input: { detail_level?: DetailLevel; max_tokens?: number; include_compact_scores?: boolean },
   consume?: ConsumeAlerts,
 ) {
   const level = input.detail_level ?? 'l1';
@@ -159,14 +161,30 @@ export function packRecall(
   let remainingFull = budget ?? explicitFullLimit;
   function viewOf(h: MemoryHit, detail: Level, needsExpansion = false) {
     if (detail !== 'l2')
-      return display(h, detail, rows, budget !== undefined, undefined, needsExpansion);
+      return display(
+        h,
+        detail,
+        rows,
+        budget !== undefined,
+        undefined,
+        needsExpansion,
+        input.include_compact_scores,
+      );
     if (!rows.has(h.chunk_id)) return null;
     const body = store.full(h, remainingFull, renderMemoryMarkdown);
     if (body === null) return null;
-    return display(h, detail, rows, budget !== undefined, {
-      body,
-      external: h.block_id === null && store.untrustedBootstrap(h.page_id),
-    });
+    return display(
+      h,
+      detail,
+      rows,
+      budget !== undefined,
+      {
+        body,
+        external: h.block_id === null && store.untrustedBootstrap(h.page_id),
+      },
+      needsExpansion,
+      input.include_compact_scores,
+    );
   }
   const included: MemoryHit[] = [];
   for (const h of ranked.hits) {

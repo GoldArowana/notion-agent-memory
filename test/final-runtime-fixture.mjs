@@ -13,7 +13,7 @@ import { fixtureEnv } from './subprocess-env.mjs';
 import { png, wav } from './perception-runtime-fixture.mjs';
 
 export const rich = (s) => [{ type: 'text', text: { content: s }, plain_text: s }];
-const meta = {
+export const stdioMeta = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
   'io.modelcontextprotocol/clientInfo': { name: 'final-runtime', version: '1' },
   'io.modelcontextprotocol/clientCapabilities': {},
@@ -54,6 +54,7 @@ export async function finalFixture(t, { properties = {}, memoryChat, video } = {
     blocks = new Map();
   const calls = {
     creates: 0,
+    sourceQueries: 0,
     embeddings: [],
     reranks: [],
     vision: 0,
@@ -61,7 +62,7 @@ export async function finalFixture(t, { properties = {}, memoryChat, video } = {
     writes: [],
     chats: [],
   };
-  const faults = { embeddings: false, rerank: false, pageReads: false };
+  const faults = { embeddings: false, rerank: false, pageReads: false, sourceQueries: false };
   const errors = [];
   let tick = 0;
   const time = () => new Date(Date.UTC(2026, 0, 1, 0, 0, ++tick)).toISOString();
@@ -205,11 +206,14 @@ export async function finalFixture(t, { properties = {}, memoryChat, video } = {
       if (['PATCH', 'DELETE'].includes(req.method) || (req.method === 'POST' && kind === 'pages'))
         calls.writes.push({ method: req.method, kind, id, action, body });
       if (kind === 'data_sources' && sources.includes(id)) {
-        if (action === 'query')
+        if (action === 'query') {
+          calls.sourceQueries++;
+          if (faults.sourceQueries) return reply(403, { message: 'Private fixture diagnostic' });
           return reply(
             200,
             list([...pages.values()].filter((p) => !p.in_trash && p.parent.data_source_id === id)),
           );
+        }
         return reply(200, {
           object: 'data_source',
           id,
@@ -302,6 +306,8 @@ export async function finalFixture(t, { properties = {}, memoryChat, video } = {
     speech = false,
     memory = false,
     reflection = false,
+    toolset,
+    staleSeconds,
   } = {}) {
     const env = {
       ...fixtureEnv(),
@@ -309,6 +315,8 @@ export async function finalFixture(t, { properties = {}, memoryChat, video } = {
       NOTION_DATA_SOURCE_ID: sources[0],
       KB_CACHE_PATH: cache,
       KB_ENABLE_WRITES: String(writes),
+      ...(toolset ? { KB_TOOLSET: toolset } : {}),
+      ...(staleSeconds !== undefined ? { KB_AUTO_SYNC_STALE_SECONDS: String(staleSeconds) } : {}),
       ...(reflection ? { KB_MEMORY_CONSOLIDATION_INTERVAL_SECONDS: '1' } : {}),
       PERCEPTION_TEST_ENDPOINT: origin,
       KB_TRANSPORT: http ? 'http' : 'stdio',
@@ -421,7 +429,9 @@ export async function finalFixture(t, { properties = {}, memoryChat, video } = {
       }
     };
     const call = async (name, args = {}) =>
-      unpack(await rpc('tools/call', { name, arguments: args, ...(http ? {} : { _meta: meta }) }));
+      unpack(
+        await rpc('tools/call', { name, arguments: args, ...(http ? {} : { _meta: stdioMeta }) }),
+      );
     return { base, rpc, call, stop };
   }
   return {

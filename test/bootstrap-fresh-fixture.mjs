@@ -312,6 +312,7 @@ export async function bootstrapFixture(t) {
   }
   return {
     dir,
+    origin,
     cache,
     root,
     outside,

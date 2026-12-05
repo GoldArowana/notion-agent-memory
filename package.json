@@ -1,6 +1,6 @@
 {
   "name": "notion-memory-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -10,14 +10,13 @@
       "default": "./dist/*.js"
     }
   },
-  "description": "Local MCP server for a searchable, block-level multimodal Notion knowledge base",
+  "description": "Turn Notion into a sub-15ms, human-editable long-term memory layer for Claude Code, Codex, Cursor, and local AI harnesses",
   "engines": {
     "node": ">=24.22.1"
   },
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "build": "node scripts/clean.mjs && tsc && node scripts/build-vector-kernel.mjs",
-    "predemo": "npm run build",
     "demo": "node scripts/demo.mjs",
     "prenotion:bootstrap": "npm run build",
     "notion:bootstrap": "node scripts/bootstrap-fresh-notion.ts",
@@ -40,13 +39,39 @@
     "wabt": "1.0.39"
   },
   "bin": {
-    "notion-memory-mcp": "dist/index.js"
+    "notion-memory-mcp": "dist/index.js",
+    "notion-agent-memory": "dist/index.js"
   },
   "files": [
     "dist/",
     "docs/",
+    "skills/",
+    "integrations/",
+    "templates/",
     "README.md",
+    "README.zh-CN.md",
     ".env.example",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "glama.json",
+    "server.json"
+  ],
+  "mcpName": "io.github.GoldArowana/notion-agent-memory",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoldArowana/notion-agent-memory.git"
+  },
+  "homepage": "https://github.com/GoldArowana/notion-agent-memory#readme",
+  "bugs": {
+    "url": "https://github.com/GoldArowana/notion-agent-memory/issues"
+  },
+  "keywords": [
+    "notion",
+    "mcp",
+    "agent-memory",
+    "claude-code",
+    "codex",
+    "cursor",
+    "sqlite",
+    "temporal-memory"
   ]
 }

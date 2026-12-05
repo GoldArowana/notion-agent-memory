@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="Notion Agent Memory Architecture: Notion Workspace synced to local SQLite Cognitive Engine feeding Claude Code, Codex, Cursor, Windsurf, Antigravity, and OpenClaw">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0F17" />
+      <stop offset="55%" stop-color="#111827" />
+      <stop offset="100%" stop-color="#0B1220" />
+    </linearGradient>
+    <linearGradient id="accentGold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#FBBF24" />
+    </linearGradient>
+    <linearGradient id="accentCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+    <linearGradient id="engineCard" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#172235" />
+      <stop offset="100%" stop-color="#101827" />
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8" />
+    </marker>
+    <marker id="arrowGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#F59E0B" />
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399" />
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="2" y="2" width="1196" height="496" rx="18" fill="url(#bgGrad)" stroke="#243045" stroke-width="2" />
+
+  <!-- Subtle Grid Dots Background -->
+  <g fill="#2A3954" opacity="0.35">
+    <circle cx="48" cy="40" r="1.5" /><circle cx="88" cy="40" r="1.5" /><circle cx="128" cy="40" r="1.5" />
+    <circle cx="1072" cy="40" r="1.5" /><circle cx="1112" cy="40" r="1.5" /><circle cx="1152" cy="40" r="1.5" />
+  </g>
+
+  <!-- Header -->
+  <text x="48" y="54" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" letter-spacing="-0.3">
+    NOTION AGENT MEMORY
+  </text>
+  <rect x="358" y="34" width="66" height="24" rx="12" fill="#1E293B" stroke="#38BDF8" stroke-width="1" />
+  <text x="391" y="50" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600" text-anchor="middle">v2.1</text>
+  <text x="48" y="79" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">
+    Human-editable Notion as your AI's long-term brain · Sub-15 ms local SQLite cognitive engine · Zero cloud lock-in
+  </text>
+
+  <!-- Top Right Pill -->
+  <rect x="896" y="34" width="256" height="32" rx="8" fill="#131C2E" stroke="#2D3E5E" stroke-width="1" />
+  <circle cx="916" cy="50" r="4.5" fill="#34D399" />
+  <text x="930" y="54" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">Local-First · 2 Runtime Deps</text>
+
+  <!-- Divider -->
+  <line x1="48" y1="98" x2="1152" y2="98" stroke="#1E293B" stroke-width="1" />
+
+  <!-- ==================== COLUMN 1: NOTION WORKSPACE ==================== -->
+  <rect x="48" y="122" width="286" height="282" rx="14" fill="#131A26" stroke="#334155" stroke-width="1.5" />
+  <rect x="48" y="122" width="286" height="4" rx="2" fill="url(#accentGold)" />
+
+  <text x="70" y="156" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.2">01 · HUMAN-EDITABLE BRAIN</text>
+  <text x="70" y="182" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Your Notion Workspace</text>
+  <text x="70" y="203" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">Inspect &amp; edit on desktop or phone</text>
+
+  <!-- Notion Items -->
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <rect x="68" y="220" width="246" height="44" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="82" y="239" fill="#F1F5F9" font-size="13" font-weight="600">Memories Database</text>
+    <text x="82" y="255" fill="#94A3B8" font-size="11.5">Core · Semantic · Procedural · Episodic</text>
+
+    <rect x="68" y="274" width="246" height="44" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="82" y="293" fill="#F1F5F9" font-size="13" font-weight="600">Media &amp; Sources + Entities</text>
+    <text x="82" y="309" fill="#94A3B8" font-size="11.5">Images, PDFs, Audio, Video &amp; Relations</text>
+
+    <rect x="68" y="328" width="246" height="58" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="82" y="347" fill="#FBBF24" font-size="12.5" font-weight="600">Zero-Loss Native Blocks</text>
+    <text x="82" y="364" fill="#94A3B8" font-size="11.5">Minimal-diff block PATCH keeps your</text>
+    <text x="82" y="378" fill="#94A3B8" font-size="11.5">block IDs, comments &amp; human edits intact</text>
+  </g>
+
+  <!-- Arrows: Notion <-> Engine -->
+  <line x1="338" y1="234" x2="404" y2="234" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)" />
+  <text x="371" y="224" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" text-anchor="middle">Delta Sync</text>
+
+  <line x1="404" y1="298" x2="338" y2="298" stroke="#F59E0B" stroke-width="2" marker-end="url(#arrowGold)" />
+  <text x="371" y="288" fill="#FCD34D" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" text-anchor="middle">Block Diff</text>
+
+  <!-- ==================== COLUMN 2: COGNITIVE ENGINE ==================== -->
+  <rect x="410" y="122" width="380" height="282" rx="14" fill="url(#engineCard)" stroke="#38BDF8" stroke-width="1.5" />
+  <rect x="410" y="122" width="380" height="4" rx="2" fill="url(#accentCyan)" />
+
+  <text x="432" y="156" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.2">02 · LOCAL SQLITE COGNITIVE ENGINE</text>
+  <text x="432" y="182" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Sub-15 ms Memory Runtime</text>
+  <text x="432" y="203" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">Offline-capable index + strict safety boundaries</text>
+
+  <!-- 2x2 Engine Feature Grid -->
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <rect x="430" y="220" width="166" height="74" rx="9" fill="#0F172A" stroke="#253550" stroke-width="1" />
+    <text x="442" y="240" fill="#38BDF8" font-size="12.5" font-weight="700">Hybrid + Graph</text>
+    <text x="442" y="257" fill="#CBD5E1" font-size="11">SQLite FTS5 + SIMD</text>
+    <text x="442" y="272" fill="#CBD5E1" font-size="11">Vectors + 12-step PPR</text>
+    <text x="442" y="286" fill="#94A3B8" font-size="10.5">3-hop Notion relations</text>
+
+    <rect x="604" y="220" width="166" height="74" rx="9" fill="#0F172A" stroke="#253550" stroke-width="1" />
+    <text x="616" y="240" fill="#FBBF24" font-size="12.5" font-weight="700">Temporal Belief</text>
+    <text x="616" y="257" fill="#CBD5E1" font-size="11">Supersession chains</text>
+    <text x="616" y="272" fill="#CBD5E1" font-size="11">as_of_iso time-travel</text>
+    <text x="616" y="286" fill="#94A3B8" font-size="10.5">Ebbinghaus activation</text>
+
+    <rect x="430" y="304" width="166" height="82" rx="9" fill="#0F172A" stroke="#253550" stroke-width="1" />
+    <text x="442" y="324" fill="#34D399" font-size="12.5" font-weight="700">Layered Briefs</text>
+    <text x="442" y="341" fill="#CBD5E1" font-size="11">Global Profile + Repo</text>
+    <text x="442" y="356" fill="#CBD5E1" font-size="11">L0 / L1 / L2 budgets</text>
+    <text x="442" y="371" fill="#94A3B8" font-size="10.5">Prospective triggers</text>
+
+    <rect x="604" y="304" width="166" height="82" rx="9" fill="#0F172A" stroke="#253550" stroke-width="1" />
+    <text x="616" y="324" fill="#F87171" font-size="12.5" font-weight="700">Trust Firewall</text>
+    <text x="616" y="341" fill="#CBD5E1" font-size="11">Human vs AI vs Web</text>
+    <text x="616" y="356" fill="#CBD5E1" font-size="11">Untrusted XML escape</text>
+    <text x="616" y="371" fill="#94A3B8" font-size="10.5">Injection warnings</text>
+  </g>
+
+  <!-- Arrows: Engine -> Harnesses -->
+  <line x1="794" y1="224" x2="860" y2="224" stroke="#34D399" stroke-width="2" marker-end="url(#arrowGreen)" />
+  <text x="827" y="213" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" text-anchor="middle">Hooks</text>
+
+  <line x1="794" y1="274" x2="860" y2="274" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)" />
+  <text x="827" y="263" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" text-anchor="middle">MCP</text>
+
+  <line x1="794" y1="324" x2="860" y2="324" stroke="#94A3B8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowCyan)" />
+  <text x="827" y="313" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" text-anchor="middle">HTTP/CLI</text>
+
+  <!-- ==================== COLUMN 3: AI HARNESSES ==================== -->
+  <rect x="866" y="122" width="286" height="282" rx="14" fill="#131A26" stroke="#334155" stroke-width="1.5" />
+  <rect x="866" y="122" width="286" height="4" rx="2" fill="#34D399" />
+
+  <text x="888" y="156" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.2">03 · EVERY LOCAL AI HARNESS</text>
+  <text x="888" y="182" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Zero-Amnesia Agents</text>
+  <text x="888" y="203" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">One command wires hooks, MCP &amp; rules</text>
+
+  <!-- Harness Chips Grid -->
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">
+    <rect x="886" y="220" width="118" height="36" rx="8" fill="#1A2333" stroke="#34D399" stroke-width="1" />
+    <text x="945" y="243" fill="#F8FAFC" text-anchor="middle">Claude Code</text>
+
+    <rect x="1014" y="220" width="118" height="36" rx="8" fill="#1A2333" stroke="#38BDF8" stroke-width="1" />
+    <text x="1073" y="243" fill="#F8FAFC" text-anchor="middle">OpenAI Codex</text>
+
+    <rect x="886" y="264" width="118" height="36" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="945" y="287" fill="#E2E8F0" text-anchor="middle">Cursor</text>
+
+    <rect x="1014" y="264" width="118" height="36" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="1073" y="287" fill="#E2E8F0" text-anchor="middle">Windsurf</text>
+
+    <rect x="886" y="308" width="118" height="36" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="945" y="331" fill="#E2E8F0" text-anchor="middle">Antigravity</text>
+
+    <rect x="1014" y="308" width="118" height="36" rx="8" fill="#1A2333" stroke="#2B3952" stroke-width="1" />
+    <text x="1073" y="331" fill="#E2E8F0" text-anchor="middle">OpenClaw</text>
+  </g>
+
+  <!-- Focused Toolset Badge -->
+  <rect x="886" y="354" width="246" height="32" rx="7" fill="#0F172A" stroke="#243045" stroke-width="1" />
+  <text x="1009" y="374" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" text-anchor="middle">
+    --toolset memory · 8 focused tools
+  </text>
+
+  <!-- ==================== BOTTOM METRIC BAR ==================== -->
+  <rect x="48" y="424" width="1104" height="52" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1" />
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" text-anchor="middle">
+    <text x="158" y="446" fill="#34D399" font-size="15" font-weight="700">3.8 ms</text>
+    <text x="158" y="464" fill="#94A3B8" font-size="11">Session Context Brief</text>
+
+    <line x1="268" y1="434" x2="268" y2="466" stroke="#1E293B" stroke-width="1" />
+
+    <text x="378" y="446" fill="#38BDF8" font-size="15" font-weight="700">14.2 ms</text>
+    <text x="378" y="464" fill="#94A3B8" font-size="11">50k Vectors (384-d p50)</text>
+
+    <line x1="488" y1="434" x2="488" y2="466" stroke="#1E293B" stroke-width="1" />
+
+    <text x="598" y="446" fill="#FBBF24" font-size="15" font-weight="700">4.1 ms</text>
+    <text x="598" y="464" fill="#94A3B8" font-size="11">20k-Page PPR Graph p50</text>
+
+    <line x1="708" y1="434" x2="708" y2="466" stroke="#1E293B" stroke-width="1" />
+
+    <text x="818" y="446" fill="#F8FAFC" font-size="15" font-weight="700">1 PATCH</text>
+    <text x="818" y="464" fill="#94A3B8" font-size="11">20-Block Minimal Diff</text>
+
+    <line x1="928" y1="434" x2="928" y2="466" stroke="#1E293B" stroke-width="1" />
+
+    <text x="1040" y="446" fill="#34D399" font-size="15" font-weight="700">477 / 477</text>
+    <text x="1040" y="464" fill="#94A3B8" font-size="11">Cross-OS Tests Passing</text>
+  </g>
+</svg>

@@ -7,6 +7,24 @@ import { loadConfig } from '../dist/config.js';
 const dataSourceId = '22c888d3-3a70-44af-ad33-004b5f6c2d8c';
 const env = { NOTION_TOKEN: 'test-token', NOTION_DATA_SOURCE_ID: dataSourceId };
 
+test('harness settings default to the full catalog and local reads, and validate explicit overrides', () => {
+  const defaults = loadConfig(env);
+  assert.equal(defaults.toolset, 'full');
+  assert.equal(defaults.autoSyncStaleSeconds, 0);
+  for (const toolset of ['full', 'memory', 'minimal']) {
+    const config = loadConfig({ ...env, KB_TOOLSET: toolset, KB_AUTO_SYNC_STALE_SECONDS: '86400' });
+    assert.equal(config.toolset, toolset);
+    assert.equal(config.autoSyncStaleSeconds, 86400);
+  }
+  assert.throws(() => loadConfig({ ...env, KB_TOOLSET: 'unknown' }), /KB_TOOLSET/);
+  for (const value of ['-1', '86401', '0.5', '1e2', 'yes']) {
+    assert.throws(
+      () => loadConfig({ ...env, KB_AUTO_SYNC_STALE_SECONDS: value }),
+      /KB_AUTO_SYNC_STALE_SECONDS/,
+    );
+  }
+});
+
 test('automatic Notion enrichment requires explicit configuration, independent of write access', () => {
   assert.equal(loadConfig({ ...env, KB_ENABLE_WRITES: 'true' }).autoEnrichNotion, false);
   const config = loadConfig({ ...env, KB_AUTO_ENRICH_NOTION: 'true' });

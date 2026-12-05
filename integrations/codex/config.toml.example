@@ -1,0 +1,11 @@
+[mcp_servers.notion_agent_memory]
+command = "/absolute/path/to/node"
+args = [
+  "--",
+  "/absolute/path/to/notion-agent-memory/dist/index.js",
+  "serve",
+  "--transport",
+  "stdio",
+  "--env-file",
+  "/absolute/path/to/private/.env",
+]

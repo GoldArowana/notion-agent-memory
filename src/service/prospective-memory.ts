@@ -108,7 +108,7 @@ function clean(input: ArmTriggerInput) {
 export class ProspectiveMemory {
   constructor(
     private readonly store: Pick<SqliteStore, 'memory' | 'prospective'>,
-    private readonly lifecycle: Pick<MemoryLifecycle, 'remember'>,
+    private readonly lifecycle: Pick<MemoryLifecycle, 'remember'> | null,
     private readonly provider: Provider,
     private readonly enableWrites: boolean,
     private readonly now: () => Date = () => new Date(),
@@ -136,7 +136,7 @@ export class ProspectiveMemory {
   }
 
   async arm(input: ArmTriggerInput) {
-    if (!this.enableWrites)
+    if (!this.enableWrites || !this.lifecycle)
       throw new DefinitiveWriteError('Arming a reminder requires write access');
     const rule = clean(input);
     const hash = canonicalHash({ ...rule, scope: input.scope ?? null });

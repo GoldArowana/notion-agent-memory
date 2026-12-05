@@ -162,10 +162,56 @@ export class SqliteStore {
     ).run(key, value);
   }
 
-  bind(
+  /** The oldest complete scan among bound sources; new sources and an empty cache need a refresh. */
+  lastContentSyncAt(): string | null {
+    const row = this.stmt(
+      `SELECT min(coalesce(scan.value,'')) AS synced_at
+       FROM active_data_sources d
+       LEFT JOIN sync_state scan ON scan.key='last_content_sync_at:' || d.data_source_id
+       WHERE EXISTS(SELECT 1 FROM sources JOIN active_data_sources USING(data_source_id)
+                    WHERE status='active')`,
+    ).get();
+    return row?.synced_at ? String(row.synced_at) : null;
+  }
+
+  /** Restrict this connection's reads without changing the shared registry or pruning pages. */
+  selectSources(primaryId: string, extras: readonly string[] = []): void {
+    const primary = normalizeId(primaryId);
+    this.selectSourceIds(primary, new Set([primary, ...extras.map(normalizeId)]));
+  }
+
+  private selectSourceIds(primary: string, ids: Iterable<string>): void {
+    const bound = this.getState('data_source_id');
+    if (bound !== null && bound !== primary)
+      throw new Error('Cache is bound to a different Notion data source.');
+    this.db.exec('DELETE FROM connection_source_ids');
+    const allow = this.stmt('INSERT INTO connection_source_ids(data_source_id) VALUES (?)');
+    for (const id of ids) allow.run(id);
+  }
+
+  tierCounts() {
+    const counts = { core: 0, semantic: 0, procedural: 0, episodic: 0 };
+    for (const row of this.stmt(
+      `SELECT memory_tier, count(*) AS pages FROM sources JOIN active_data_sources USING(data_source_id)
+       WHERE status='active' GROUP BY memory_tier`,
+    ).all()) {
+      counts[row.memory_tier as keyof typeof counts] = Number(row.pages);
+    }
+    return counts;
+  }
+
+  cacheHealth() {
+    return {
+      schema_version: Number(this.stmt('PRAGMA user_version').get()!.user_version),
+      quick_check: this.stmt('PRAGMA quick_check(1)').get()!.quick_check as string,
+    };
+  }
+
+  private registerSelectedSources(
     primaryId: string,
-    extras: readonly string[] = [],
-    roles: Readonly<Record<string, DataSourceRole>> = {},
+    extras: readonly string[],
+    roles: Readonly<Record<string, DataSourceRole>>,
+    updateRoles: boolean,
   ): void {
     const primary = normalizeId(primaryId);
     const selected = new Map<string, DataSourceRole>();
@@ -174,20 +220,37 @@ export class SqliteStore {
       selected.set(id, roles[id] ?? 'general');
     }
     selected.set(primary, 'sources');
+    this.selectSourceIds(primary, selected.keys());
+    if (this.getState('data_source_id') === null) this.setState('data_source_id', primary);
+    const register = this.stmt(`INSERT INTO data_sources(data_source_id,role) VALUES(?,?)
+      ON CONFLICT(data_source_id) DO UPDATE SET role=excluded.role,enabled=1
+      WHERE enabled=0 OR (? AND role<>excluded.role)`);
+    for (const [id, role] of selected) register.run(id, role, Number(updateRoles));
+  }
+
+  /** Add any missing sources for a scoped refresh while preserving other connections' inventories. */
+  ensureSources(
+    primaryId: string,
+    extras: readonly string[] = [],
+    roles: Readonly<Record<string, DataSourceRole>> = {},
+  ): void {
+    transaction(this.db, () => this.registerSelectedSources(primaryId, extras, roles, false));
+  }
+
+  bind(
+    primaryId: string,
+    extras: readonly string[] = [],
+    roles: Readonly<Record<string, DataSourceRole>> = {},
+  ): void {
     transaction(this.db, () => {
-      const bound = this.getState('data_source_id');
-      if (bound !== null && bound !== primary)
-        throw new Error('Cache is bound to a different Notion data source.');
-      if (bound === null) this.setState('data_source_id', primary);
-      this.db.exec('DELETE FROM connection_source_ids');
-      const allow = this.stmt('INSERT INTO connection_source_ids(data_source_id) VALUES (?)');
-      for (const id of selected.keys()) allow.run(id);
+      this.registerSelectedSources(primaryId, extras, roles, true);
       // A removed source can lose permissions while offline. Re-enabling it starts a fresh inventory.
       const removed = this.stmt(
         'SELECT data_source_id FROM data_sources WHERE enabled=1 AND data_source_id NOT IN (SELECT data_source_id FROM connection_source_ids)',
       ).all();
       for (const row of removed) {
         const id = String(row.data_source_id);
+        this.stmt('DELETE FROM sync_state WHERE key=?').run('last_content_sync_at:' + id);
         this.stmt(
           "DELETE FROM content_chunks WHERE page_id IN(SELECT page_id FROM sources WHERE data_source_id=? AND status='active')",
         ).run(id);
@@ -198,10 +261,6 @@ export class SqliteStore {
           "UPDATE data_sources SET enabled=0,watermark_iso=NULL,watermark_page_ids_json='[]',schema_hash=NULL,last_full_reconcile_at=NULL WHERE data_source_id=?",
         ).run(id);
       }
-      const register = this.stmt(`INSERT INTO data_sources(data_source_id,role) VALUES(?,?)
-        ON CONFLICT(data_source_id) DO UPDATE SET role=excluded.role,enabled=1
-        WHERE enabled=0 OR role<>excluded.role`);
-      for (const [id, role] of selected) register.run(id, role);
       this.assets.configurePolicy();
     });
   }
@@ -541,6 +600,12 @@ export class SqliteStore {
     return blocks;
   }
 
+  hasActivePages(): boolean {
+    return !!this.stmt(
+      "SELECT 1 FROM sources JOIN active_data_sources USING(data_source_id) WHERE status='active' LIMIT 1",
+    ).get();
+  }
+
   stats() {
     const row = this.stmt(
       `SELECT
@@ -628,6 +693,9 @@ export class SqliteStore {
         checkpoint.last_full_reconcile_at ?? null,
         id,
       );
+      // Content scans publish a watermark (possibly null for an empty source) only on convergence.
+      if (checkpoint.watermark_iso !== undefined)
+        this.setState('last_content_sync_at:' + id, new Date().toISOString());
       return archived;
     });
   }

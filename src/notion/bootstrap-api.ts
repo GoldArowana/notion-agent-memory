@@ -11,9 +11,12 @@ export type BootstrapRequest = (
 
 /** The administrative CLI has its own transport. Scoped runtime clients retain
  * their existing methods and authorization checks. */
-export function bootstrapApi(token: string): BootstrapRequest {
+export function bootstrapApi(
+  token: string,
+  options: { fetch?: typeof fetch } = {},
+): BootstrapRequest {
   if (!token.trim()) throw new Error('Missing Notion token');
-  const request = createNotionRequest({ token });
+  const request = createNotionRequest({ token, ...options });
   return (method, path, body) => {
     const endpoint = path.split('?', 1)[0];
     const query =

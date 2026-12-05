@@ -1,6 +1,6 @@
 import { MEMORY_TIERS, type MemoryTier, type Modality } from '../domain/types.js';
 import { memoryActivation } from './memory-activation.js';
-import type { MemoryFilter, MemoryRecord } from '../storage/memory-store.js';
+import type { BootstrapRow, MemoryFilter, MemoryRecord } from '../storage/memory-store.js';
 import type { RetrievalInput, SearchHit } from '../storage/retrieval.js';
 import type { SqliteStore } from '../storage/sqlite-store.js';
 import { citation, type HybridSearch, type RankedSearchHit } from './hybrid-search.js';
@@ -20,6 +20,8 @@ export interface RecallInput {
   include_superseded?: boolean;
   include_history?: boolean;
   reinforce?: boolean;
+  /** Preserve ranking scores in compact output for CLI displays. */
+  include_compact_scores?: boolean;
   limit?: number;
 }
 
@@ -27,7 +29,11 @@ export interface BootstrapInput {
   context_query?: string;
   scope?: string;
   max_tokens?: number;
+  include_global_core?: boolean;
 }
+
+type BriefBootstrapInput = BootstrapInput & { as_of_iso?: string; core_only?: boolean };
+export type BootstrapEntry = BootstrapRow & { summary: string };
 
 type DecayingTier = Exclude<MemoryTier, 'core'>;
 const defaultDays = { episodic: 14, semantic: 180, procedural: 365 };
@@ -111,7 +117,9 @@ export class MemoryRanking {
       throw new Error('Memory half-lives must be positive and finite');
   }
 
-  async recall(input: RecallInput, consume?: ConsumeAlerts) {
+  /** The provider lookup may await network I/O. Hydrate, rank, and disclose its
+   * candidates only when the caller opens the final visibility snapshot. */
+  private async prepareRecall(input: RecallInput) {
     const query = input.query.trim();
     if (!query) throw new Error('Memory recall requires a query');
     const limit = bounded(input.limit ?? 10, 100);
@@ -134,28 +142,38 @@ export class MemoryRanking {
       ...(input.modality ? { modality: input.modality } : {}),
     };
     const matches = await this.hybrid.search(search);
+    return (now: number, fire?: ConsumeAlerts) => {
+      const finalTime = input.as_of_iso === undefined ? now : at;
+      const verified = { ...memory, as_of_iso: new Date(finalTime).toISOString() };
+      const ranked = this.assemble(
+        matches,
+        { ...search, memory: verified },
+        verified,
+        finalTime,
+        limit,
+        history,
+        input.as_of_iso !== undefined,
+      );
+      const result = packRecall(ranked, this.store.disclosure, input, fire);
+      const delivered = new Set(result.hits.map((h) => h.page_id));
+      return { result, access: ranked.hits.filter((h) => delivered.has(h.page_id)) };
+    };
+  }
+
+  async recall(input: RecallInput, consume?: ConsumeAlerts) {
+    const select = await this.prepareRecall(input);
     const fire =
-      input.context_query && !history && input.as_of_iso === undefined ? consume : undefined;
+      input.context_query &&
+      !input.include_history &&
+      !input.include_superseded &&
+      input.as_of_iso === undefined
+        ? consume
+        : undefined;
     const { result, access } = this.store.retrieval.withSnapshot(
-      () => {
-        const finalTime = input.as_of_iso === undefined ? this.now() : at;
-        const verified = { ...memory, as_of_iso: new Date(finalTime).toISOString() };
-        const ranked = this.assemble(
-          matches,
-          { ...search, memory: verified },
-          verified,
-          finalTime,
-          limit,
-          history,
-          input.as_of_iso !== undefined,
-        );
-        const result = packRecall(ranked, this.store.disclosure, input, fire);
-        const delivered = new Set(result.hits.map((h) => h.page_id));
-        return { result, access: ranked.hits.filter((h) => delivered.has(h.page_id)) };
-      },
+      () => select(this.now(), fire),
       fire ? 'write' : 'read',
     );
-    if (input.reinforce !== false && access.length) this.rememberAccess(access);
+    if (input.reinforce !== false && access.length) this.reinforce(access);
     return result;
   }
 
@@ -352,45 +370,105 @@ export class MemoryRanking {
   }
 
   bootstrap(input: BootstrapInput = {}, consume?: ConsumeAlerts) {
+    return this.packBootstrap(input, consume);
+  }
+
+  /** Keep structured entries in the same visibility snapshot as the selected passages. */
+  bootstrapEntries(input: BriefBootstrapInput, consume?: ConsumeAlerts) {
+    const entries: BootstrapEntry[] = [];
+    return { ...this.packBootstrap(input, consume, entries), entries };
+  }
+
+  /** Read every scope, citation, and bootstrap entry from one SQLite snapshot. */
+  async selectContext(
+    input: BriefBootstrapInput,
+    queries: RecallInput[],
+    alerts?: Promise<ConsumeAlerts>,
+  ) {
+    const [prepared, consume] = await Promise.all([
+      Promise.all(queries.map((query) => this.prepareRecall(query))),
+      alerts,
+    ]);
+    const entries: BootstrapEntry[] = [];
+    const results: ReturnType<typeof packRecall>[] = [];
+    const bootstrap = this.packBootstrap(input, consume, entries, (at) => {
+      for (const select of prepared) results.push(select(at).result);
+    });
+    return { bootstrap: { ...bootstrap, entries }, results };
+  }
+
+  private packBootstrap(
+    input: BriefBootstrapInput,
+    consume?: ConsumeAlerts,
+    entries?: BootstrapEntry[],
+    selectRecalls?: (at: number) => void,
+  ) {
     const budget = bounded(input.max_tokens ?? 2000, 32768);
-    const at = this.now();
+    const fire = input.context_query && input.as_of_iso === undefined ? consume : undefined;
+    // An unscoped legacy bootstrap searches the whole registry. A harness brief
+    // without a project can only disclose the two global scope aliases.
+    const globalBrief = entries !== undefined && (!input.scope || input.scope === 'global');
+    const layerCore = !!(input.scope && input.include_global_core);
+    const flexible = layerCore || entries !== undefined;
     return this.store.retrieval.withSnapshot(
       () => {
-        const alerts = input.context_query && consume ? consume(budget) : [];
+        const at = input.as_of_iso === undefined ? this.now() : Date.parse(input.as_of_iso);
+        if (!Number.isFinite(at)) throw new Error('Invalid as_of_iso');
+        const as_of_iso = new Date(at).toISOString();
+        selectRecalls?.(at);
+        const alerts = fire ? fire(budget) : [];
         const alertCost = alerts.length ? Buffer.byteLength(JSON.stringify(alerts)) : 0;
         const textBudget = budget - alertCost;
         const warnings = new Set<string>();
         const filter = {
-          as_of_iso: new Date(at).toISOString(),
+          as_of_iso,
           ...(input.scope === undefined ? {} : { scope: input.scope }),
         };
-        // Every emitted line consumes at least its tier prefix, even with an empty title or body.
-        const core = this.store.memory.bootstrapCore(
-          filter,
-          Math.max(1, Math.ceil(textBudget / '[core ] '.length)),
-        );
+        const coreFilter = { ...filter, includeGlobalScopes: globalBrief || layerCore };
+        // Layered selection can pass over an oversized envelope, so read further
+        // candidates lazily until even a plain core line cannot fit.
+        const coreRows = flexible
+          ? this.store.memory.bootstrapCoreRows(coreFilter)
+          : this.store.memory.bootstrapCore(
+              coreFilter,
+              Math.max(1, Math.ceil(textBudget / '[core ] '.length)),
+            ).rows;
         const lines: string[] = [];
         let used = 0,
-          includedCore = 0;
-        const add = (
-          m: Pick<MemoryRecord, 'scope' | 'title' | 'page_id' | 'memory_tier'>,
-          share: number,
-        ) => {
+          consideredCore = 0,
+          includedCore = 0,
+          totalCore = 0;
+        const add = (m: BootstrapRow, share: number, coreCount = 0) => {
           const separator = lines.length ? 1 : 0;
           const left = textBudget - used - separator;
-          const prefix = '[' + m.memory_tier + ' ' + m.page_id + '] ';
-          if (Buffer.byteLength(prefix) + 4 > left) return false;
-          const available = Math.min(left, Math.max(Buffer.byteLength(prefix) + 4, share));
+          const globalProcedure =
+            layerCore && !globalBrief && m.scope === '' && m.memory_tier === 'procedural';
+          const prefix =
+            '[' + m.memory_tier + ' ' + m.page_id + '] ' + (globalProcedure ? '(global) ' : '');
+          const prefixBytes = Buffer.byteLength(prefix);
+          if (prefixBytes + 4 > left) return false;
+          const available = Math.min(left, Math.max(prefixBytes + 4, share));
+          let allowance = available - prefixBytes;
+          const source = this.store.disclosure.untrustedBootstrap(m.page_id)
+            ? 'https://www.notion.so/' + m.page_id.replaceAll('-', '')
+            : undefined;
+          if (source && coreCount > 0) {
+            // Reserve the wrapper first, then split the remaining bytes. Six
+            // bytes suffice for one scalar even when it escapes to &quot;.
+            const overhead = Buffer.byteLength(untrustedEnvelope('', source).text);
+            const contentShare = Math.floor((left - overhead) / coreCount) - prefixBytes - 1;
+            allowance = Math.min(left - prefixBytes, overhead + Math.max(6, contentShare));
+            if (allowance <= overhead) return false;
+          }
           const title = m.title.replace(/\s+/gu, ' ').trim();
           const samples = this.store.retrieval
             .pageSamples(m.page_id, 3, { scope: m.scope })
             .map((s) => s.replace(/\s+/gu, ' ').trim())
             .filter((s) => s && s !== title);
-          const allowance = available - Buffer.byteLength(prefix);
           const body = [title, ...new Set(samples)].filter(Boolean).join(' — ');
           let passage = clip(body, allowance);
-          if (this.store.disclosure.untrustedBootstrap(m.page_id)) {
-            const source = 'https://www.notion.so/' + m.page_id.replaceAll('-', '');
+          let entryTitle = title;
+          if (source) {
             // Clip the quoted body before escaping, preserving the closing tag even
             // for an input made entirely of XML metacharacters or non-BMP scalars.
             const points = [...passage];
@@ -409,25 +487,57 @@ export class MemoryRanking {
             const quoted = untrustedEnvelope(points.slice(0, lo).join(''), source);
             for (const warning of quoted.warnings) warnings.add(warning);
             passage = quoted.text;
+            if (entries) entryTitle = untrustedEnvelope(title, source).text;
           }
           const line = prefix + passage;
           lines.push(line);
           used += separator + Buffer.byteLength(line);
+          entries?.push({
+            page_id: m.page_id,
+            scope: m.scope,
+            trust_tier: source ? 'external_untrusted' : m.trust_tier,
+            memory_tier: m.memory_tier,
+            title: entryTitle,
+            summary: passage,
+          });
           return true;
         };
-        for (const [i, m] of core.rows.entries()) {
-          const share = Math.floor((textBudget - used) / (core.total - i)) - 1;
-          if (!add(m, share)) break;
-          includedCore++;
+        for (const m of coreRows) {
+          totalCore = m.total;
+          const left = textBudget - used - (lines.length ? 1 : 0);
+          if (left < Buffer.byteLength('[core ' + m.page_id + '] ') + 4) break;
+          const count = totalCore - consideredCore;
+          const share = Math.floor((textBudget - used) / count) - 1;
+          consideredCore++;
+          if (add(m, share, flexible ? count : 0)) includedCore++;
+          else if (!flexible) break;
         }
-        const remaining = textBudget - used - (lines.length ? 1 : 0);
-        if (includedCore === core.total && remaining >= '[episodic ] '.length + 4) {
-          const others = this.store.memory.bootstrapRecent(
-            filter,
-            Math.ceil(remaining / '[episodic ] '.length),
-            this.halfLives,
-          );
-          for (const m of others) if (!add(m, 512)) break;
+        const addRecent = (globalProcedure: boolean) => {
+          // Every recent line needs at least the shortest tier prefix, a UUID and four body bytes.
+          const minimum = '[episodic ] '.length + 36 + 4;
+          const remaining = () => textBudget - used - (lines.length ? 1 : 0);
+          if (remaining() < minimum) return;
+          const recentFilter = globalProcedure
+            ? { as_of_iso, scope: '', tiers: ['procedural'] as const }
+            : { ...filter, includeGlobalScopes: globalBrief };
+          const skipOversized = layerCore || globalBrief;
+          const others = skipOversized
+            ? this.store.memory.bootstrapRecentRows(recentFilter, this.halfLives)
+            : this.store.memory.bootstrapRecent(
+                recentFilter,
+                Math.ceil(remaining() / '[episodic ] '.length),
+                this.halfLives,
+              );
+          for (const m of others) {
+            // A protected envelope can cost more than a later scoped entry.
+            // Exhaust eligible scoped rows before trying global procedures.
+            if (!add(m, 512) && !skipOversized) break;
+            if (remaining() < minimum) break;
+          }
+        };
+        if (!input.core_only && (flexible || includedCore === totalCore)) {
+          addRecent(false);
+          if (layerCore && !globalBrief) addRecent(true);
         }
         return {
           context: lines.join('\n'),
@@ -436,15 +546,17 @@ export class MemoryRanking {
           triggered_prospective_memories: alerts,
           token_accounting: 'utf8_bytes_upper_bound' as const,
           included_core: includedCore,
-          omitted_core: core.total - includedCore,
+          omitted_core: totalCore - includedCore,
           included_other: lines.length - includedCore,
         };
       },
-      input.context_query && consume ? 'write' : 'read',
+      fire ? 'write' : 'read',
     );
   }
 
-  private rememberAccess(hits: MemoryHit[]) {
+  /** Queue accesses only after the caller has selected the pages it will disclose. */
+  reinforce(hits: readonly Pick<MemoryRecord, 'page_id' | 'scope'>[]) {
+    if (!hits.length) return;
     const at = new Date(this.now()).toISOString();
     for (const { page_id, scope } of hits) {
       const key = JSON.stringify([page_id, scope]),
